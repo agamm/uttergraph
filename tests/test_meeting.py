@@ -81,6 +81,8 @@ def test_graph_agent_writes_entities_actions_and_research_stub(tmp_path) -> None
 
     assert (writer.entities_dir / "Sarah.md").exists()
     assert (writer.entities_dir / "Slack.md").exists()
+    sarah = (writer.entities_dir / "Sarah.md").read_text(encoding="utf-8")
+    assert "[[Slack]]" in sarah
     assert "follow up with Sarah" in writer.actions_path.read_text(encoding="utf-8")
     assert list(writer.research_dir.glob("*.md"))
 
@@ -125,6 +127,41 @@ class FailingRunner:
     @staticmethod
     async def run(agent, prompt):  # type: ignore[no-untyped-def]
         raise AssertionError("manual merge corrections should not call the model")
+
+
+class GhostRelationshipRunner:
+    @staticmethod
+    async def run(agent, prompt):  # type: ignore[no-untyped-def]
+        return FakeAgentResult(
+            json.dumps(
+                {
+                    "entities": [
+                        {
+                            "name": "Alaska Air Group",
+                            "type": "organization",
+                            "aliases": [],
+                            "relationships": ["Alaska Air Group acquisition of Hawaiian Holdings"],
+                            "claims": ["Alaska Air Group acquired Hawaiian Holdings"],
+                            "evidence_summary": "Alaska Air Group acquired Hawaiian Holdings.",
+                        }
+                    ],
+                    "actions": [],
+                    "research_queries": [],
+                }
+            )
+        )
+
+
+def test_graph_agent_does_not_create_ghost_relationship_links(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Mock Interview", "")
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=GhostRelationshipRunner)
+
+    evidence = writer.write_transcript_turn("Alaska Air Group acquired Hawaiian Holdings.")
+    graph.process_transcript_turn(evidence.summary, evidence)
+
+    entity = (writer.entities_dir / "Alaska Air Group.md").read_text(encoding="utf-8")
+    assert "[[Alaska Air Group acquisition of Hawaiian Holdings]]" not in entity
+    assert not (writer.entities_dir / "Alaska Air Group acquisition of Hawaiian Holdings.md").exists()
 
 
 class ClaimMemoryRunner:
@@ -179,6 +216,18 @@ def test_graph_agent_writes_claims_and_memory(tmp_path) -> None:
     assert memory["canonical_entities"][0]["aliases"] == ["Air Group", "Alaska"]
     assert ClaimMemoryRunner.prompts[0]["graph_memory"]["conversation_type"] == "unknown"
     assert ClaimMemoryRunner.prompts[0]["known_entities"] == []
+
+
+def test_graph_index_has_one_line_per_entity(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Graph Dedupe", "")
+
+    first = writer.write_transcript_turn("We use HubSpot for intake.")
+    second = writer.write_transcript_turn("HubSpot also supports renewals.")
+    writer.upsert_entity_markdown("HubSpot", "software", first, "Used for intake.", "meeting")
+    writer.upsert_entity_markdown("HubSpot", "software", second, "Supports renewals.", "meeting")
+
+    graph = writer.graph_path.read_text(encoding="utf-8")
+    assert graph.count("[[HubSpot]]") == 1
 
 
 def test_graph_agent_filters_generic_entities_to_open_ended(tmp_path) -> None:

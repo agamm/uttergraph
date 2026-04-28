@@ -508,9 +508,9 @@ class MeetingWriter:
                 )
                 show_action("Created entity [[" + clean_name + "]]")
 
-            graph_line = f"- {wikilink(clean_name)} ({entity_type}). Evidence: {evidence.ref}\n"
             graph_content = self.graph_path.read_text(encoding="utf-8")
-            if graph_line not in graph_content:
+            if not _graph_has_entity(graph_content, clean_name):
+                graph_line = f"- {wikilink(clean_name)} ({entity_type}). Evidence: {evidence.ref}\n"
                 with self.graph_path.open("a", encoding="utf-8") as handle:
                     handle.write(graph_line)
 
@@ -730,6 +730,11 @@ def _obsidian_file_uri(path: Path) -> str:
 
 def _obsidian_vault_file_uri(vault_name: str, file_name: str) -> str:
     return "obsidian://open?vault=" + quote(vault_name, safe="") + "&file=" + quote(file_name, safe="")
+
+
+def _graph_has_entity(content: str, name: str) -> bool:
+    pattern = r"^-\s+\[\[" + re.escape(safe_obsidian_name(name)) + r"\]\]\s+\("
+    return re.search(pattern, content, flags=re.MULTILINE) is not None
 
 
 def _empty_graph_memory() -> Dict[str, Any]:

@@ -281,6 +281,7 @@ class GraphAgent:
                 evidence = self._evidence_for_update_item(merge, default_evidence, items)
                 self.writer.merge_entity(from_name, to_name, evidence)
 
+        planned_entities = []
         for entity in update.get("entities", []):
             if not isinstance(entity, dict):
                 continue
@@ -296,14 +297,26 @@ class GraphAgent:
                 summary = str(entity.get("evidence_summary") or short_text(text))
                 self.writer.append_open_ended(summary, evidence)
                 continue
+            planned_entities.append((entity, name, evidence, text, raw_aliases, claims))
+
+        valid_relationship_targets = {
+            name.casefold(): name
+            for name in self.writer.entity_names()
+        }
+        for _, name, _, _, _, _ in planned_entities:
+            valid_relationship_targets[name.casefold()] = name
+
+        for entity, name, evidence, text, raw_aliases, claims in planned_entities:
             aliases = list(raw_aliases)
+            raw_name = str(entity.get("name", "")).strip()
             if safe_obsidian_name(raw_name) != name:
                 aliases.append(raw_name)
             relationships = []
             for relationship in self._clean_string_list(entity.get("relationships")):
                 canonical = self._canonical_entity_name(relationship, text, specific_project)
-                if canonical and canonical != name:
-                    relationships.append(canonical)
+                target = valid_relationship_targets.get(canonical.casefold()) if canonical else None
+                if target and target != name:
+                    relationships.append(target)
             self.writer.upsert_entity_markdown(
                 name=name,
                 entity_type=self._clean_type(entity.get("type")),
