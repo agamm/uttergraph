@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from urllib.parse import parse_qs, urlparse
 
 import uttergraph.meeting as meeting_module
 from uttergraph.cli import _choose_resume_or_new
@@ -265,7 +266,7 @@ def test_choose_resume_or_new_selector_options_and_delete_title(tmp_path) -> Non
     assert not writer.root.exists()
 
 
-def test_try_open_obsidian_uses_direct_app_path(monkeypatch, tmp_path) -> None:
+def test_try_open_obsidian_opens_exact_graph_file_uri(monkeypatch, tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
     home = tmp_path / "home"
     commands = []
@@ -285,11 +286,83 @@ def test_try_open_obsidian_uses_direct_app_path(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
 
     assert writer.try_open_obsidian() is True
-    assert commands == [["open", "-a", "Obsidian", str(writer.root)]]
+    assert commands[0] == ["open", "-a", "Obsidian", str(writer.root)]
+    assert commands[1][0] == "open"
+    parsed = urlparse(commands[1][1])
+    assert parsed.scheme == "obsidian"
+    assert parsed.netloc == "open"
+    assert parse_qs(parsed.query)["path"] == [str(writer.graph_path)]
 
     config = json.loads((home / "Library" / "Application Support" / "obsidian" / "obsidian.json").read_text())
     assert list(config["vaults"].values())[0]["path"] == str(writer.root)
     events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
     open_event = next(event for event in events if event["type"] == "obsidian.open_attempted")
-    assert open_event["command"] == "open -a Obsidian"
-    assert "uri" not in open_event
+    assert open_event["command"] == "open obsidian://open?path=<graph.md>"
+    assert open_event["uri_target"] == str(writer.graph_path)
+
+
+def test_try_open_obsidian_reports_uri_switch_failure(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
+    home = tmp_path / "home"
+    calls = 0
+
+    class FakeResult:
+        def __init__(self, returncode: int, stderr: str = "") -> None:
+            self.returncode = returncode
+            self.stderr = stderr
+
+    def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return FakeResult(0)
+        return FakeResult(1, "vault not found")
+
+    monkeypatch.setattr(meeting_module.sys, "platform", "darwin")
+    monkeypatch.setattr(meeting_module.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(meeting_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(meeting_module, "show_action_busy", lambda message: None)
+    monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
+
+    assert writer.try_open_obsidian() is False
+
+    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
+    failed = next(event for event in events if event["type"] == "obsidian.open_failed")
+    assert failed["uri_target"] == str(writer.graph_path)
+    assert failed["uri_open_error"] == "vault not found"
+
+
+def test_register_obsidian_vault_prunes_old_uttergraph_meetings(monkeypatch, tmp_path) -> None:
+    meetings_dir = tmp_path / "meetings"
+    old_meeting = meetings_dir / "2026-04-27-old"
+    old_meeting.mkdir(parents=True)
+    stale_meeting = meetings_dir / "2026-04-27-deleted"
+    other_vault = tmp_path / "other-vault"
+    other_vault.mkdir()
+    writer = MeetingWriter.create(meetings_dir, "Current", "")
+    home = tmp_path / "home"
+    config_path = home / "Library" / "Application Support" / "obsidian" / "obsidian.json"
+    config_path.parent.mkdir(parents=True)
+    config_path.write_text(
+        json.dumps(
+            {
+                "vaults": {
+                    "old": {"path": str(old_meeting), "open": True},
+                    "stale": {"path": str(stale_meeting), "open": True},
+                    "other": {"path": str(other_vault), "open": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(meeting_module.Path, "home", classmethod(lambda cls: home))
+    vault_id = writer._register_obsidian_vault()
+
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    vaults = config["vaults"]
+    assert vaults[vault_id]["path"] == str(writer.root)
+    assert vaults[vault_id]["open"] is True
+    assert vaults["old"]["open"] is False
+    assert "stale" not in vaults
+    assert vaults["other"]["open"] is True

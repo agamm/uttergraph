@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import quote
 
 from .console import say, show_action, show_action_busy
 
@@ -556,43 +557,50 @@ class MeetingWriter:
             return False
         (self.root / ".obsidian").mkdir(exist_ok=True)
         vault_id = self._register_obsidian_vault()
-        try:
-            show_action_busy("Opening Obsidian vault...")
-            result = subprocess.run(
-                ["open", "-a", "Obsidian", str(self.root)],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
+        path_uri = _obsidian_file_uri(self.graph_path)
+        vault_uri = _obsidian_vault_file_uri(self.root.name, self.graph_path.name)
+        show_action_busy("Opening Obsidian vault...")
+        app_code, app_error = _run_open_command(["open", "-a", "Obsidian", str(self.root)])
+        uri_code, uri_error = _run_open_command(["open", path_uri])
+        used_uri_command = "open obsidian://open?path=<graph.md>"
+        vault_uri_code = 0
+        vault_uri_error = ""
+        if uri_code != 0:
+            vault_uri_code, vault_uri_error = _run_open_command(["open", vault_uri])
+            if vault_uri_code == 0:
+                uri_code = 0
+                used_uri_command = "open obsidian://open?vault=<meeting>&file=graph.md"
+        show_action_busy(None)
+        if uri_code != 0:
+            if app_code == 0:
+                say("Opened Obsidian, but could not switch to this meeting vault.")
+            else:
+                say("Could not open Obsidian.")
+            say("Meeting directory: " + str(self.root))
+            self.append_event(
+                {
+                    "type": "obsidian.open_failed",
+                    "vault_id": vault_id,
+                    "command": "open obsidian://open?path=<graph.md>",
+                    "app_open_returncode": app_code,
+                    "app_open_error": app_error,
+                    "uri_open_returncode": uri_code,
+                    "uri_open_error": uri_error,
+                    "vault_uri_open_returncode": vault_uri_code,
+                    "vault_uri_open_error": vault_uri_error,
+                    "uri_target": str(self.graph_path),
+                }
             )
-            if result.returncode != 0:
-                error = (result.stderr or "open returned a non-zero status").strip()
-                say("Could not open Obsidian. Meeting directory: " + str(self.root))
-                self.append_event(
-                    {
-                        "type": "obsidian.open_failed",
-                        "vault_id": vault_id,
-                        "command": "open -a Obsidian",
-                        "error": error,
-                    }
-                )
-                return False
-        except OSError as exc:
-            say("Could not open Obsidian. Meeting directory: " + str(self.root))
-            self.append_event({"type": "obsidian.open_failed", "vault_id": vault_id, "error": str(exc)})
             return False
-        except subprocess.TimeoutExpired as exc:
-            say("Could not confirm Obsidian opened. Meeting directory: " + str(self.root))
-            self.append_event({"type": "obsidian.open_timeout", "vault_id": vault_id, "error": str(exc)})
-            return False
-        finally:
-            show_action_busy(None)
         show_action("Opened Obsidian vault")
         self.append_event(
             {
                 "type": "obsidian.open_attempted",
                 "vault_id": vault_id,
-                "command": "open -a Obsidian",
+                "command": used_uri_command,
+                "fallback_command": "open -a Obsidian",
+                "app_open_returncode": app_code,
+                "uri_target": str(self.graph_path),
             }
         )
         return True
@@ -607,6 +615,7 @@ class MeetingWriter:
             else:
                 config = {}
             vaults = config.setdefault("vaults", {})
+            _prune_old_uttergraph_vaults(vaults, current_root=self.root)
             vaults[vault_id] = {
                 "path": str(self.root),
                 "ts": int(datetime.now().timestamp() * 1000),
@@ -623,3 +632,48 @@ class MeetingWriter:
 
     def pause(self) -> None:
         self.record_status("paused", "meeting paused; run uttergraph start to continue")
+
+
+def _obsidian_file_uri(path: Path) -> str:
+    return "obsidian://open?path=" + quote(str(path), safe="")
+
+
+def _obsidian_vault_file_uri(vault_name: str, file_name: str) -> str:
+    return "obsidian://open?vault=" + quote(vault_name, safe="") + "&file=" + quote(file_name, safe="")
+
+
+def _prune_old_uttergraph_vaults(vaults: Dict[str, Any], current_root: Path) -> None:
+    meetings_dir = current_root.parent.resolve()
+    current = current_root.resolve()
+    for vault_id, value in list(vaults.items()):
+        if not isinstance(value, dict):
+            continue
+        path_text = str(value.get("path") or "")
+        if not path_text:
+            continue
+        try:
+            path = Path(path_text).expanduser().resolve()
+        except OSError:
+            continue
+        if path == current or path.parent != meetings_dir:
+            continue
+        if path.exists():
+            value["open"] = False
+        else:
+            del vaults[vault_id]
+
+
+def _run_open_command(command: List[str]) -> tuple[int, str]:
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except OSError as exc:
+        return 1, str(exc)
+    except subprocess.TimeoutExpired as exc:
+        return 1, str(exc)
+    return result.returncode, (result.stderr or "").strip()
