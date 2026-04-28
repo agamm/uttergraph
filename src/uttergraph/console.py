@@ -211,6 +211,10 @@ class LiveTerminal:
         header.add_column(justify="right")
         header.add_row(Text("Uttergraph", style="bold cyan"), _status_text(status))
         header.add_row(Text("Meeting: " + self.title, style="white"), Text(str(self.root), style="dim"))
+        header.add_row(
+            Text("Ctrl+C pauses and exits. Run start again to resume.", style="bold yellow"),
+            Text("Type stop recording to finish.", style="bold yellow"),
+        )
         live_line = Text()
         live_line.append("Live: ", style="bold blue")
         if live_text:
@@ -258,7 +262,7 @@ class LiveTerminal:
         input_text_rendered.append("> ", style="bold magenta")
         input_text_rendered.append(input_text, style="white")
         input_text_rendered.append("▌", style="bold magenta")
-        input_text_rendered.append("\nCtrl+C pauses. Type stop recording to finish.", style="dim")
+        input_text_rendered.append("\nCtrl+C pauses and exits. Type stop recording to finish.", style="bold yellow")
         panels.append(
             Panel(
                 input_text_rendered,
