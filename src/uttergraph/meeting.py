@@ -1,0 +1,604 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional
+
+from .console import say, show_action, show_action_busy
+
+
+BAD_OBSIDIAN_CHARS = re.compile(r"[#|^:\[\]]|%%")
+EVENT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+@dataclass(frozen=True)
+class Evidence:
+    source: str
+    block_id: str
+    ref: str
+    summary: str
+
+
+def now_iso() -> str:
+    return datetime.now().strftime(EVENT_TIME_FORMAT)
+
+
+def slugify(value: str, fallback: str = "meeting") -> str:
+    value = value.strip().lower()
+    value = BAD_OBSIDIAN_CHARS.sub(" ", value)
+    value = re.sub(r"[^a-z0-9]+", "-", value)
+    value = value.strip("-")
+    return value or fallback
+
+
+def safe_obsidian_name(value: str, fallback: str = "Entity") -> str:
+    value = BAD_OBSIDIAN_CHARS.sub(" ", value).strip()
+    value = re.sub(r"\s+", " ", value)
+    value = value.strip(". ")
+    return value or fallback
+
+
+def wikilink(value: str) -> str:
+    return "[[" + safe_obsidian_name(value) + "]]"
+
+
+def short_text(value: str, limit: int = 180) -> str:
+    value = re.sub(r"\s+", " ", value.strip())
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip() + "..."
+
+
+class MeetingWriter:
+    def __init__(self, root: Path, title: str, context: str = "") -> None:
+        self.root = root
+        self.title = title
+        self.context = context
+        self.entities_dir = root / "entities"
+        self.research_dir = root / "research"
+        self.audio_dir = root / "audio"
+        self.chunks_dir = self.audio_dir / "chunks"
+        self.meta_dir = root / ".uttergraph"
+        self.transcript_path = root / "transcript.md"
+        self.notes_path = root / "notes.md"
+        self.graph_path = root / "graph.md"
+        self.actions_path = root / "actions.md"
+        self.open_ended_path = root / "open_ended.md"
+        self.summary_path = root / "summary.md"
+        self.events_path = self.meta_dir / "events.jsonl"
+        self.state_path = self.meta_dir / "state.json"
+        self.audio_queue_path = self.meta_dir / "audio-queue.jsonl"
+        self._lock = threading.RLock()
+        self._state = self._load_state()
+
+    @classmethod
+    def create(cls, meetings_dir: Path, title: str, context: str = "") -> "MeetingWriter":
+        date_part = datetime.now().strftime("%Y-%m-%d")
+        base_name = date_part + "-" + slugify(title)
+        meetings_dir.mkdir(parents=True, exist_ok=True)
+        root = meetings_dir / base_name
+        suffix = 2
+        while root.exists():
+            root = meetings_dir / (base_name + "-" + str(suffix))
+            suffix += 1
+
+        for path in [
+            root,
+            root / "entities",
+            root / "research",
+            root / "audio",
+            root / "audio" / "chunks",
+            root / ".uttergraph",
+        ]:
+            path.mkdir(parents=True, exist_ok=True)
+
+        writer = cls(root=root, title=title, context=context)
+        writer._initialize_files()
+        writer.append_event(
+            {
+                "type": "meeting.created",
+                "title": title,
+                "context": context,
+                "meeting_dir": str(root),
+            }
+        )
+        writer._save_state()
+        return writer
+
+    @classmethod
+    def resume(cls, root: Path) -> "MeetingWriter":
+        state_path = root / ".uttergraph" / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        writer = cls(root=root, title=state.get("title", root.name), context=state.get("context", ""))
+        writer._ensure_structure()
+        writer.append_event({"type": "meeting.resumed", "meeting_dir": str(root)})
+        writer.record_status("resumed", "meeting resumed from existing vault")
+        return writer
+
+    @classmethod
+    def find_latest_resumable(cls, meetings_dir: Path) -> Optional[Path]:
+        if not meetings_dir.exists():
+            return None
+        candidates = []
+        for state_path in meetings_dir.glob("*/.uttergraph/state.json"):
+            try:
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if state.get("status") == "stopped":
+                continue
+            candidates.append((state_path.stat().st_mtime, state_path.parent.parent))
+        if not candidates:
+            return None
+        candidates.sort(reverse=True)
+        return candidates[0][1]
+
+    def _initialize_files(self) -> None:
+        self._ensure_structure()
+        context_block = ""
+        if self.context:
+            context_block = "\n## Background Context\n\n" + self.context.strip() + "\n"
+
+        self.transcript_path.write_text(
+            "# Transcript\n"
+            + context_block
+            + "\n",
+            encoding="utf-8",
+        )
+        self.notes_path.write_text("# Manual Notes\n\n", encoding="utf-8")
+        self.graph_path.write_text("# Meeting Graph\n\n", encoding="utf-8")
+        self.actions_path.write_text("# Actions\n\n", encoding="utf-8")
+        self.open_ended_path.write_text("# Open Ended\n\n", encoding="utf-8")
+        self.summary_path.write_text("# Summary\n\n", encoding="utf-8")
+        self.events_path.touch()
+        self.audio_queue_path.touch()
+
+    def _ensure_structure(self) -> None:
+        for path in [
+            self.root,
+            self.entities_dir,
+            self.research_dir,
+            self.audio_dir,
+            self.chunks_dir,
+            self.meta_dir,
+        ]:
+            path.mkdir(parents=True, exist_ok=True)
+        if not self.transcript_path.exists():
+            self.transcript_path.write_text("# Transcript\n\n", encoding="utf-8")
+        if not self.notes_path.exists():
+            self.notes_path.write_text("# Manual Notes\n\n", encoding="utf-8")
+        if not self.graph_path.exists():
+            self.graph_path.write_text("# Meeting Graph\n\n", encoding="utf-8")
+        if not self.actions_path.exists():
+            self.actions_path.write_text("# Actions\n\n", encoding="utf-8")
+        if not self.open_ended_path.exists():
+            self.open_ended_path.write_text("# Open Ended\n\n", encoding="utf-8")
+        if not self.summary_path.exists():
+            self.summary_path.write_text("# Summary\n\n", encoding="utf-8")
+        self.events_path.touch()
+        self.audio_queue_path.touch()
+
+    def _load_state(self) -> Dict[str, Any]:
+        if not self.state_path.exists():
+            return {
+                "title": self.title,
+                "context": self.context,
+                "created_at": now_iso(),
+                "status": "created",
+                "counters": {},
+            }
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
+
+    def _save_state(self) -> None:
+        with self._lock:
+            self._state["updated_at"] = now_iso()
+            self.state_path.write_text(
+                json.dumps(self._state, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+    def _next_counter(self, name: str) -> int:
+        with self._lock:
+            counters = self._state.setdefault("counters", {})
+            counters[name] = int(counters.get(name, 0)) + 1
+            self._save_state()
+            return counters[name]
+
+    def append_event(self, event: Dict[str, Any]) -> None:
+        with self._lock:
+            payload = dict(event)
+            payload.setdefault("created_at", now_iso())
+            with self.events_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, sort_keys=True) + "\n")
+
+    def record_status(self, status: str, detail: str = "") -> None:
+        with self._lock:
+            self._state["status"] = status
+            self._save_state()
+            self.append_event({"type": "status", "status": status, "detail": detail})
+
+    def write_transcript_turn(
+        self,
+        text: str,
+        speaker: str = "Unknown speaker",
+        item_id: Optional[str] = None,
+    ) -> Evidence:
+        with self._lock:
+            number = self._next_counter("segment")
+            block_id = "seg-" + str(number).zfill(6)
+            timestamp = datetime.now().strftime("%H:%M:%S")
+            clean_speaker = safe_obsidian_name(speaker, fallback="Unknown speaker")
+            clean_text = text.strip()
+            with self.transcript_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"**{clean_speaker}** {timestamp}\n")
+                handle.write(clean_text + f" ^{block_id}\n\n")
+
+            evidence = Evidence(
+                source="meeting",
+                block_id=block_id,
+                ref=f"[[transcript#^{block_id}]]",
+                summary=short_text(clean_text),
+            )
+            self.append_event(
+                {
+                    "type": "write_transcript_turn",
+                    "speaker": clean_speaker,
+                    "text": clean_text,
+                    "block_id": block_id,
+                    "item_id": item_id,
+                    "source": "meeting",
+                }
+            )
+            return evidence
+
+    def write_manual_note(self, text: str) -> Evidence:
+        with self._lock:
+            number = self._next_counter("note")
+            block_id = "note-" + str(number).zfill(6)
+            timestamp = datetime.now().strftime("%H:%M:%S")
+            clean_text = re.sub(r"\s+", " ", text.strip())
+            with self.notes_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"- {timestamp} {clean_text} ^{block_id}\n")
+
+            evidence = Evidence(
+                source="manual",
+                block_id=block_id,
+                ref=f"[[notes#^{block_id}]]",
+                summary=short_text(clean_text),
+            )
+            self.append_event(
+                {
+                    "type": "write_manual_note",
+                    "text": clean_text,
+                    "block_id": block_id,
+                    "source": "manual",
+                }
+            )
+            return evidence
+
+    def append_action(self, task: str, evidence: Evidence) -> None:
+        with self._lock:
+            clean_task = short_text(task, limit=220).rstrip(".")
+            line = f"- [ ] {clean_task}. Evidence: {evidence.ref}\n"
+            current = self.actions_path.read_text(encoding="utf-8")
+            if line in current:
+                return
+            with self.actions_path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+            show_action("Added action item: " + clean_task)
+            self.append_event(
+                {
+                    "type": "action_item",
+                    "task": clean_task,
+                    "evidence": evidence.ref,
+                    "source": evidence.source,
+                }
+            )
+
+    def append_open_ended(self, note: str, evidence: Evidence) -> None:
+        with self._lock:
+            clean_note = short_text(note, limit=260).rstrip(".")
+            if not clean_note:
+                return
+            line = f"- {clean_note}. Evidence: {evidence.ref}\n"
+            current = self.open_ended_path.read_text(encoding="utf-8")
+            if line in current:
+                return
+            with self.open_ended_path.open("a", encoding="utf-8") as handle:
+                handle.write(line)
+            self.append_event(
+                {
+                    "type": "open_ended_note",
+                    "note": clean_note,
+                    "evidence": evidence.ref,
+                    "source": evidence.source,
+                }
+            )
+
+    def write_summary(self, content: str) -> None:
+        with self._lock:
+            clean_content = content.strip()
+            if not clean_content:
+                return
+            self.summary_path.write_text("# Summary\n\n" + clean_content + "\n", encoding="utf-8")
+            self.append_event({"type": "summary_written", "path": str(self.summary_path)})
+
+    def write_research_request(self, query: str, evidence: Evidence) -> Path:
+        with self._lock:
+            name = safe_obsidian_name(short_text(query, limit=64), fallback="research-request")
+            path = self.research_dir / (slugify(name, fallback="research-request") + ".md")
+            content = (
+                "---\n"
+                "source: web\n"
+                "status: pending\n"
+                "---\n\n"
+                f"# External Research Request: {name}\n\n"
+                f"Requested from manual note. Evidence: {evidence.ref}\n\n"
+                "No external facts have been fetched yet.\n"
+            )
+            if not path.exists():
+                path.write_text(content, encoding="utf-8")
+                show_action("Queued web research: " + short_text(query, limit=90))
+            self.append_event(
+                {
+                    "type": "web_research",
+                    "status": "pending",
+                    "query": query,
+                    "evidence": evidence.ref,
+                    "path": str(path),
+                    "source": "web",
+                }
+            )
+            return path
+
+    def upsert_entity_markdown(
+        self,
+        name: str,
+        entity_type: str,
+        evidence: Evidence,
+        evidence_summary: str,
+        source: str,
+        aliases: Optional[Iterable[str]] = None,
+        relationships: Optional[Iterable[str]] = None,
+    ) -> Path:
+        with self._lock:
+            clean_name = safe_obsidian_name(name)
+            path = self.entities_dir / (clean_name + ".md")
+            aliases = [safe_obsidian_name(alias) for alias in (aliases or []) if alias.strip()]
+            relationships = [safe_obsidian_name(item) for item in (relationships or []) if item.strip()]
+            evidence_line = f"- {evidence.ref} {short_text(evidence_summary)}"
+            relationship_lines = [
+                f"- Mentioned with {wikilink(other)}. Evidence: {evidence.ref}"
+                for other in relationships
+                if other != clean_name
+            ]
+
+            if path.exists():
+                content = path.read_text(encoding="utf-8")
+                changed = False
+                updated_content = self._append_aliases(content, aliases)
+                if updated_content != content:
+                    content = updated_content
+                    changed = True
+                if evidence.ref not in content:
+                    content = self._append_to_section(content, "## Evidence", evidence_line)
+                    changed = True
+                for line in relationship_lines:
+                    if line not in content:
+                        content = self._append_to_section(content, "## Relationships", line)
+                        changed = True
+                if changed:
+                    path.write_text(content, encoding="utf-8")
+                    show_action("Updated entity [[" + clean_name + "]]")
+            else:
+                alias_block = "[]"
+                if aliases:
+                    alias_block = "\n" + "\n".join("  - " + alias for alias in aliases)
+                rel_block = ""
+                if relationship_lines:
+                    rel_block = "\n".join(relationship_lines) + "\n"
+                path.write_text(
+                    "---\n"
+                    f"type: {entity_type}\n"
+                    f"source: {source}\n"
+                    "confidence: low\n"
+                    f"aliases: {alias_block}\n"
+                    "---\n\n"
+                    f"# {clean_name}\n\n"
+                    "## Evidence\n\n"
+                    f"{evidence_line}\n\n"
+                    "## Relationships\n\n"
+                    f"{rel_block}",
+                    encoding="utf-8",
+                )
+                show_action("Created entity [[" + clean_name + "]]")
+
+            graph_line = f"- {datetime.now().strftime('%H:%M:%S')} {wikilink(clean_name)} ({entity_type}). Evidence: {evidence.ref}\n"
+            graph_content = self.graph_path.read_text(encoding="utf-8")
+            if graph_line not in graph_content:
+                with self.graph_path.open("a", encoding="utf-8") as handle:
+                    handle.write(graph_line)
+
+            self.append_event(
+                {
+                    "type": "upsert_entity_markdown",
+                    "entity": clean_name,
+                    "entity_type": entity_type,
+                    "evidence": evidence.ref,
+                    "source": source,
+                    "path": str(path),
+                }
+            )
+            return path
+
+    def merge_entity(self, from_name: str, to_name: str, evidence: Evidence) -> None:
+        with self._lock:
+            source_name = self._resolve_entity_name(from_name)
+            target_name = self._resolve_entity_name(to_name)
+            if source_name.casefold() == target_name.casefold():
+                return
+
+            target_path = self.entities_dir / (target_name + ".md")
+            entity_type = self._read_entity_type(target_path) or "entity"
+            self.upsert_entity_markdown(
+                name=target_name,
+                entity_type=entity_type,
+                evidence=evidence,
+                evidence_summary=f"Manual correction: {source_name} is {target_name}.",
+                source="manual",
+                aliases=[source_name],
+            )
+            self._replace_wikilink_everywhere(source_name, target_name)
+            source_path = self.entities_dir / (source_name + ".md")
+            if source_path.exists():
+                source_path.unlink()
+            show_action("Merged entity [[" + source_name + "]] into [[" + target_name + "]]")
+            self.append_event(
+                {
+                    "type": "merge_entity",
+                    "from": source_name,
+                    "to": target_name,
+                    "evidence": evidence.ref,
+                    "source": evidence.source,
+                }
+            )
+
+    def _read_entity_type(self, path: Path) -> Optional[str]:
+        if not path.exists():
+            return None
+        match = re.search(r"^type:\s*(.+?)\s*$", path.read_text(encoding="utf-8"), flags=re.MULTILINE)
+        if not match:
+            return None
+        return match.group(1).strip()
+
+    def _resolve_entity_name(self, name: str) -> str:
+        clean_name = safe_obsidian_name(name)
+        for path in self.entities_dir.glob("*.md"):
+            if path.stem.casefold() == clean_name.casefold():
+                return path.stem
+        return clean_name
+
+    def _replace_wikilink_everywhere(self, from_name: str, to_name: str) -> None:
+        old_link = wikilink(from_name)
+        new_link = wikilink(to_name)
+        for path in [self.graph_path, self.actions_path, self.open_ended_path, self.summary_path]:
+            self._replace_text(path, old_link, new_link)
+        for path in self.entities_dir.glob("*.md"):
+            self._replace_text(path, old_link, new_link)
+
+    def _replace_text(self, path: Path, old: str, new: str) -> None:
+        if not path.exists():
+            return
+        content = path.read_text(encoding="utf-8")
+        updated = content.replace(old, new)
+        if updated != content:
+            path.write_text(updated, encoding="utf-8")
+
+    def _append_aliases(self, content: str, aliases: Iterable[str]) -> str:
+        clean_aliases = [safe_obsidian_name(alias) for alias in aliases if alias.strip()]
+        if not clean_aliases:
+            return content
+        existing = set(re.findall(r"^\s*-\s+(.+?)\s*$", content, flags=re.MULTILINE))
+        additions = [alias for alias in clean_aliases if alias not in existing and alias not in content.splitlines()[:8]]
+        if not additions:
+            return content
+        if "aliases: []" in content:
+            alias_block = "aliases:\n" + "\n".join("  - " + alias for alias in additions)
+            return content.replace("aliases: []", alias_block, 1)
+        alias_match = re.search(r"^aliases:\s*\n((?:\s+- .+\n)*)", content, flags=re.MULTILINE)
+        if alias_match:
+            insert_at = alias_match.end()
+            return content[:insert_at] + "".join("  - " + alias + "\n" for alias in additions) + content[insert_at:]
+        return content.replace("---\n\n", "---\naliases:\n" + "".join("  - " + alias + "\n" for alias in additions) + "\n", 1)
+
+    def _append_to_section(self, content: str, heading: str, line: str) -> str:
+        if heading not in content:
+            return content.rstrip() + f"\n\n{heading}\n\n{line}\n"
+        marker = heading + "\n"
+        index = content.index(marker) + len(marker)
+        next_heading = content.find("\n## ", index)
+        insert_at = len(content) if next_heading == -1 else next_heading
+        section = content[index:insert_at]
+        prefix = "" if section.endswith("\n") else "\n"
+        return content[:insert_at] + prefix + line + "\n" + content[insert_at:]
+
+    def try_open_obsidian(self) -> bool:
+        if sys.platform != "darwin":
+            say("Obsidian launch skipped: not macOS. Meeting directory: " + str(self.root))
+            return False
+        (self.root / ".obsidian").mkdir(exist_ok=True)
+        vault_id = self._register_obsidian_vault()
+        try:
+            show_action_busy("Opening Obsidian vault...")
+            result = subprocess.run(
+                ["open", "-a", "Obsidian", str(self.root)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if result.returncode != 0:
+                error = (result.stderr or "open returned a non-zero status").strip()
+                say("Could not open Obsidian. Meeting directory: " + str(self.root))
+                self.append_event(
+                    {
+                        "type": "obsidian.open_failed",
+                        "vault_id": vault_id,
+                        "command": "open -a Obsidian",
+                        "error": error,
+                    }
+                )
+                return False
+        except OSError as exc:
+            say("Could not open Obsidian. Meeting directory: " + str(self.root))
+            self.append_event({"type": "obsidian.open_failed", "vault_id": vault_id, "error": str(exc)})
+            return False
+        except subprocess.TimeoutExpired as exc:
+            say("Could not confirm Obsidian opened. Meeting directory: " + str(self.root))
+            self.append_event({"type": "obsidian.open_timeout", "vault_id": vault_id, "error": str(exc)})
+            return False
+        finally:
+            show_action_busy(None)
+        show_action("Opened Obsidian vault")
+        self.append_event(
+            {
+                "type": "obsidian.open_attempted",
+                "vault_id": vault_id,
+                "command": "open -a Obsidian",
+            }
+        )
+        return True
+
+    def _register_obsidian_vault(self) -> str:
+        vault_id = hashlib.sha256(str(self.root).encode("utf-8")).hexdigest()[:16]
+        config_path = Path.home() / "Library" / "Application Support" / "obsidian" / "obsidian.json"
+        try:
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            if config_path.exists():
+                config = json.loads(config_path.read_text(encoding="utf-8"))
+            else:
+                config = {}
+            vaults = config.setdefault("vaults", {})
+            vaults[vault_id] = {
+                "path": str(self.root),
+                "ts": int(datetime.now().timestamp() * 1000),
+                "open": True,
+            }
+            config_path.write_text(json.dumps(config, sort_keys=True) + "\n", encoding="utf-8")
+            self.append_event({"type": "obsidian.vault_registered", "vault_id": vault_id})
+        except (OSError, json.JSONDecodeError) as exc:
+            self.append_event({"type": "obsidian.register_failed", "error": str(exc)})
+        return vault_id
+
+    def finish(self) -> None:
+        self.record_status("stopped")
+
+    def pause(self) -> None:
+        self.record_status("paused", "meeting paused; run uttergraph start to continue")

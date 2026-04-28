@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "uttergraph"
+version = "0.1.0"
+description = "Local CLI meeting recorder that writes an Obsidian-compatible meeting graph."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+  "numpy>=1.23",
+  "openai-agents>=0.1.0",
+  "python-dotenv>=1.0.0",
+  "rich>=13.7",
+  "sounddevice>=0.4.6",
+  "websocket-client>=1.7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+]
+
+[project.scripts]
+uttergraph = "uttergraph.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

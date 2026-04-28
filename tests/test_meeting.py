@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+import uttergraph.meeting as meeting_module
+from uttergraph.cli import _choose_resume_or_new, _transcription_prompt
+from uttergraph.graph import GraphAgent
+from uttergraph.meeting import MeetingWriter, safe_obsidian_name, slugify
+
+
+@dataclass
+class FakeAgentResult:
+    final_output: str
+
+
+class FakeRunner:
+    @staticmethod
+    async def run(agent, prompt):  # type: ignore[no-untyped-def]
+        return FakeAgentResult(
+            json.dumps(
+                {
+                    "entities": [
+                        {
+                            "name": "Sarah",
+                            "type": "person",
+                            "aliases": [],
+                            "relationships": ["Slack"],
+                            "evidence_summary": "Sarah was identified as a speaker.",
+                        },
+                        {
+                            "name": "Slack",
+                            "type": "software",
+                            "aliases": [],
+                            "relationships": ["Sarah"],
+                            "evidence_summary": "Slack approvals were mentioned.",
+                        },
+                    ],
+                    "actions": ["follow up with Sarah about Slack approvals"],
+                    "research_queries": ["Acme product lines"],
+                }
+            )
+        )
+
+
+def test_slugify_and_safe_obsidian_name() -> None:
+    assert slugify("Acme Discovery #1") == "acme-discovery-1"
+    assert safe_obsidian_name("HubSpot: CRM [[bad]]") == "HubSpot CRM bad"
+
+
+def test_meeting_writer_creates_vault_shape(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Acme Discovery", "Acme uses Slack.")
+
+    assert (writer.root / "transcript.md").exists()
+    assert (writer.root / "notes.md").exists()
+    assert (writer.root / "entities").is_dir()
+    assert (writer.root / ".uttergraph" / "audio-queue.jsonl").exists()
+
+    evidence = writer.write_transcript_turn("We use HubSpot for intake.")
+    writer.upsert_entity_markdown("HubSpot", "software", evidence, "Used for intake.", "meeting")
+
+    entity = writer.root / "entities" / "HubSpot.md"
+    assert "[[transcript#^seg-000001]]" in entity.read_text(encoding="utf-8")
+    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
+    assert any(event["type"] == "write_transcript_turn" for event in events)
+
+
+def test_graph_agent_writes_entities_actions_and_research_stub(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=FakeRunner)
+
+    evidence = writer.write_manual_note("other speaker is Sarah. follow up with Sarah about Slack approvals. look up Acme product lines")
+    graph.process_manual_note(evidence.summary, evidence)
+
+    assert (writer.entities_dir / "Sarah.md").exists()
+    assert (writer.entities_dir / "Slack.md").exists()
+    assert "follow up with Sarah" in writer.actions_path.read_text(encoding="utf-8")
+    assert list(writer.research_dir.glob("*.md"))
+
+
+class GenericEntityRunner:
+    @staticmethod
+    async def run(agent, prompt):  # type: ignore[no-untyped-def]
+        return FakeAgentResult(
+            json.dumps(
+                {
+                    "entities": [
+                        {
+                            "name": "situation",
+                            "type": "entity",
+                            "aliases": [],
+                            "relationships": [],
+                            "evidence_summary": "The speaker is thinking about an unnamed situation.",
+                        },
+                        {
+                            "name": "Project",
+                            "type": "entity",
+                            "aliases": [],
+                            "relationships": [],
+                            "evidence_summary": "The project is not going the way the speaker wanted.",
+                        },
+                        {
+                            "name": "Leetcode 2027",
+                            "type": "entity",
+                            "aliases": [],
+                            "relationships": ["Project"],
+                            "evidence_summary": "Leetcode 2027 is the project being discussed.",
+                        },
+                    ],
+                    "actions": [],
+                    "research_queries": [],
+                }
+            )
+        )
+
+
+class FailingRunner:
+    @staticmethod
+    async def run(agent, prompt):  # type: ignore[no-untyped-def]
+        raise AssertionError("manual merge corrections should not call the model")
+
+
+def test_graph_agent_filters_generic_entities_to_open_ended(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=GenericEntityRunner)
+
+    evidence = writer.write_transcript_turn("Yeah, the project about Leetcode 2027.")
+    graph.process_transcript_turn(evidence.summary, evidence)
+
+    assert not (writer.entities_dir / "situation.md").exists()
+    assert not (writer.entities_dir / "Project.md").exists()
+    assert not (writer.entities_dir / "Leetcode 2027.md").exists()
+    assert (writer.entities_dir / "Leetcode 2027 project.md").exists()
+    open_ended = writer.open_ended_path.read_text(encoding="utf-8")
+    assert "unnamed situation" in open_ended
+
+
+def test_manual_note_can_merge_entities(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
+    first = writer.write_transcript_turn("Anthony was mentioned.")
+    second = writer.write_transcript_turn("Bob was mentioned.")
+    writer.upsert_entity_markdown("Anthony", "person", first, "Anthony was mentioned.", "meeting")
+    writer.upsert_entity_markdown("Bob", "person", second, "Bob was mentioned.", "meeting")
+
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=FailingRunner)
+    evidence = writer.write_manual_note("merge anthony with bob, only bob real")
+    graph.process_manual_note(evidence.summary, evidence)
+
+    assert not (writer.entities_dir / "Anthony.md").exists()
+    bob = (writer.entities_dir / "Bob.md").read_text(encoding="utf-8")
+    assert "Anthony" in bob
+    assert "[[notes#^note-000001]]" in bob
+    graph = writer.graph_path.read_text(encoding="utf-8")
+    assert "[[Anthony]]" not in graph
+    assert "(entity)" not in graph
+
+
+def test_meeting_resume_continues_counters(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
+    writer.write_transcript_turn("First segment.")
+    writer.pause()
+
+    assert MeetingWriter.find_latest_resumable(tmp_path) == writer.root
+
+    resumed = MeetingWriter.resume(writer.root)
+    resumed.write_transcript_turn("Second segment.")
+    transcript = resumed.transcript_path.read_text(encoding="utf-8")
+    assert "^seg-000001" in transcript
+    assert "^seg-000002" in transcript
+
+    resumed.finish()
+    assert MeetingWriter.find_latest_resumable(tmp_path) is None
+
+
+def test_choose_resume_or_new_prompts(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
+    writer.pause()
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "3")
+    decision = _choose_resume_or_new(writer.root)
+    assert decision.resume_root is None
+    assert decision.suggested_title is None
+    assert writer.root.exists()
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    decision = _choose_resume_or_new(writer.root)
+    assert decision.resume_root == writer.root
+
+
+def test_choose_resume_or_new_can_delete_paused_meeting(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Delete Me", "")
+    writer.pause()
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "2")
+    decision = _choose_resume_or_new(writer.root)
+    assert decision.resume_root is None
+    assert decision.suggested_title == "Delete Me"
+    assert not writer.root.exists()
+
+
+def test_choose_resume_or_new_selector_options_and_delete_title(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Selector Delete", "")
+    writer.pause()
+    seen = {}
+
+    def selector(prompt, **kwargs):  # type: ignore[no-untyped-def]
+        seen["prompt"] = prompt
+        seen["options"] = kwargs["options"]
+        return "2"
+
+    decision = _choose_resume_or_new(writer.root, selector=selector)
+
+    assert decision.resume_root is None
+    assert decision.suggested_title == "Selector Delete"
+    assert seen["prompt"] == "Choose meeting action"
+    assert seen["options"][0][1] == "Resume paused meeting"
+    assert seen["options"][1][1] == "Delete and start new"
+    assert not writer.root.exists()
+
+
+def test_transcription_prompt_includes_noise_guidance_and_context() -> None:
+    prompt = _transcription_prompt("Patrick project")
+
+    assert "do not invent text" in prompt
+    assert "Meeting context: Patrick project" in prompt
+
+
+def test_try_open_obsidian_uses_direct_app_path(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
+    home = tmp_path / "home"
+    commands = []
+
+    class FakeResult:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
+        commands.append(command)
+        return FakeResult()
+
+    monkeypatch.setattr(meeting_module.sys, "platform", "darwin")
+    monkeypatch.setattr(meeting_module.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(meeting_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(meeting_module, "show_action_busy", lambda message: None)
+    monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
+
+    assert writer.try_open_obsidian() is True
+    assert commands == [["open", "-a", "Obsidian", str(writer.root)]]
+
+    config = json.loads((home / "Library" / "Application Support" / "obsidian" / "obsidian.json").read_text())
+    assert list(config["vaults"].values())[0]["path"] == str(writer.root)
+    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
+    open_event = next(event for event in events if event["type"] == "obsidian.open_attempted")
+    assert open_event["command"] == "open -a Obsidian"
+    assert "uri" not in open_event
