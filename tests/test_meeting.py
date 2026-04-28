@@ -290,6 +290,31 @@ def test_graph_queue_skips_malformed_jsonl_lines(tmp_path) -> None:
     assert [item.task_id for item in pending] == ["meeting:seg-000001"]
 
 
+def test_graph_queue_pending_count_tracks_unfinished_tasks(tmp_path) -> None:
+    queue_path = tmp_path / "graph-queue.jsonl"
+    first = GraphTask(
+        task_id="meeting:seg-000001",
+        source="meeting",
+        text="first",
+        evidence=Evidence(source="meeting", block_id="seg-000001", ref="[[transcript#^seg-000001]]", summary="first"),
+    )
+    second = GraphTask(
+        task_id="meeting:seg-000002",
+        source="meeting",
+        text="second",
+        evidence=Evidence(source="meeting", block_id="seg-000002", ref="[[transcript#^seg-000002]]", summary="second"),
+    )
+    log = GraphQueueLog(queue_path)
+
+    log.enqueue(first)
+    log.enqueue(second)
+    assert log.pending_count() == 2
+
+    log.mark_done([first.task_id])
+    loaded = GraphQueueLog(queue_path)
+    assert loaded.pending_count() == 1
+
+
 def test_manual_note_can_merge_entities(tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
     first = writer.write_transcript_turn("Anthony was mentioned.")

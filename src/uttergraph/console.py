@@ -53,6 +53,12 @@ def show_action_busy(message: Optional[str]) -> None:
         ui.set_action_busy(message)
 
 
+def show_graph_queue_status(pending: int) -> None:
+    ui = get_live_ui()
+    if ui is not None and ui.active:
+        ui.set_graph_queue_status(pending)
+
+
 class LiveTerminal:
     def __init__(self, title: str, root: Path) -> None:
         self.title = title
@@ -66,6 +72,7 @@ class LiveTerminal:
         self.completed_live_text = ""
         self.actions: list[str] = []
         self.action_busy: Optional[str] = None
+        self.graph_queue_pending = 0
         self._lock = threading.Lock()
         self._original_termios = None
         self._console: Optional[Console] = None
@@ -137,6 +144,11 @@ class LiveTerminal:
             self.action_busy = value
         self.render(force=True)
 
+    def set_graph_queue_status(self, pending: int) -> None:
+        with self._lock:
+            self.graph_queue_pending = max(0, pending)
+        self.render(force=True)
+
     def show_summary(self, value: str) -> None:
         with self._lock:
             self.summary = value.strip()
@@ -193,6 +205,7 @@ class LiveTerminal:
             input_text = self.input_text
             actions = list(self.actions)
             action_busy = self.action_busy
+            graph_queue_pending = self.graph_queue_pending
             summary = self.summary
 
         header = Table.grid(expand=True)
@@ -216,13 +229,22 @@ class LiveTerminal:
             Panel(header, box=box.ROUNDED, border_style="cyan", padding=(0, 1)),
         ]
 
-        if actions or action_busy:
+        if actions or action_busy or graph_queue_pending:
             action_text = Text()
             if action_busy:
                 action_text.append("◌ ", style="bold yellow")
                 action_text.append(action_busy, style="yellow")
+            if graph_queue_pending:
+                if action_busy:
+                    action_text.append("\n")
+                action_text.append("• ", style="yellow")
+                action_text.append(
+                    f"Graph queue: {graph_queue_pending} unfinished markdown update"
+                    + ("s" if graph_queue_pending != 1 else ""),
+                    style="bold yellow",
+                )
             for index, action in enumerate(actions):
-                if index or action_busy:
+                if index or action_busy or graph_queue_pending:
                     action_text.append("\n")
                 action_text.append("• ", style="green")
                 action_text.append(action, style="white")

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from .console import show_action_busy
+from .console import show_action, show_action_busy, show_graph_queue_status
 from .meeting import Evidence, MeetingWriter, now_iso, safe_obsidian_name, short_text
 
 
@@ -165,6 +165,9 @@ class GraphQueueLog:
                     )
                 )
             return tasks
+
+    def pending_count(self) -> int:
+        return len(self.pending_tasks())
 
     def _append(self, event: Dict[str, Any]) -> None:
         payload = dict(event)
@@ -580,6 +583,7 @@ class GraphWorker:
         for task in self.log.pending_tasks():
             self._queue.put(task)
         self._thread.start()
+        self._publish_queue_status()
 
     def stop(self, timeout: float = 300.0) -> bool:
         if not self._started:
@@ -588,19 +592,38 @@ class GraphWorker:
         while self._queue.unfinished_tasks and time.monotonic() < deadline:
             time.sleep(0.1)
         if self._queue.unfinished_tasks:
+            pending = self.pending_count()
             self.writer.append_event(
                 {
                     "type": "graph_worker.stop_timeout",
                     "unfinished_tasks": self._queue.unfinished_tasks,
+                    "pending_tasks": pending,
                 }
+            )
+            self._publish_queue_status()
+            show_action(
+                f"Graph queue unfinished: {pending} markdown update"
+                + ("s" if pending != 1 else "")
+                + " will resume next time."
             )
             return False
         self._queue.put(None)
         self._thread.join(timeout=max(1.0, deadline - time.monotonic()))
         if self._thread.is_alive():
-            self.writer.append_event({"type": "graph_worker.stop_timeout"})
+            pending = self.pending_count()
+            self.writer.append_event({"type": "graph_worker.stop_timeout", "pending_tasks": pending})
+            self._publish_queue_status()
+            show_action(
+                f"Graph queue unfinished: {pending} markdown update"
+                + ("s" if pending != 1 else "")
+                + " will resume next time."
+            )
             return False
+        self._publish_queue_status()
         return True
+
+    def pending_count(self) -> int:
+        return self.log.pending_count()
 
     def process_transcript_turn(self, text: str, evidence: Evidence) -> None:
         show_action_busy("Queued markdown update...")
@@ -619,6 +642,10 @@ class GraphWorker:
         )
         if self.log.enqueue(task):
             self._queue.put(task)
+            self._publish_queue_status()
+
+    def _publish_queue_status(self) -> None:
+        show_graph_queue_status(self.pending_count())
 
     def _run(self) -> None:
         while True:
@@ -658,6 +685,7 @@ class GraphWorker:
 
         try:
             show_action_busy(self.agent.model + " editing markdown from transcript batch...")
+            self._publish_queue_status()
             self.agent.process_transcript_batch([(task.text, task.evidence) for task in batch])
             self.log.mark_done(task.task_id for task in batch)
         except Exception as exc:
@@ -674,7 +702,8 @@ class GraphWorker:
         finally:
             for _ in batch:
                 self._queue.task_done()
-            if self._queue.empty():
+            self._publish_queue_status()
+            if self._queue.empty() and self.pending_count() == 0:
                 show_action_busy(None)
             else:
                 show_action_busy("Graph updates queued...")
@@ -689,6 +718,7 @@ class GraphWorker:
                 show_action_busy(self.agent.model + " editing markdown from transcript...")
             else:
                 show_action_busy(self.agent.model + " editing markdown from manual note...")
+            self._publish_queue_status()
             if source == "meeting":
                 self.agent.process_transcript_turn(text, evidence)
             else:
@@ -705,7 +735,8 @@ class GraphWorker:
                 }
             )
         finally:
-            if self._queue.empty():
+            self._publish_queue_status()
+            if self._queue.empty() and self.pending_count() == 0:
                 show_action_busy(None)
             else:
                 show_action_busy("Graph updates queued...")

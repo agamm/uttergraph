@@ -169,6 +169,8 @@ def start(args: argparse.Namespace) -> int:
         graph.start()
         ui.start()
         set_live_ui(ui if ui.active else None)
+        if ui.active:
+            ui.set_graph_queue_status(graph.pending_count())
         transcriber.start()
         if not args.no_obsidian:
             writer.try_open_obsidian()
@@ -211,6 +213,7 @@ def start(args: argparse.Namespace) -> int:
         can_finish = stop_reason == "stopped" and dictation_finished and not pending_audio
         say("Finishing queued graph updates...")
         graph_finished = graph.stop(timeout=300.0 if can_finish else 3.0)
+        pending_graph = graph.pending_count()
         can_finish = can_finish and graph_finished
         if can_finish:
             say("Writing meeting summary...")
@@ -229,6 +232,7 @@ def start(args: argparse.Namespace) -> int:
                     {
                         "type": "meeting.stop_deferred",
                         "pending_audio_chunks": len(pending_audio),
+                        "pending_graph_tasks": pending_graph,
                         "dictation_finished": dictation_finished,
                         "graph_finished": graph_finished,
                     }
