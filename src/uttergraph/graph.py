@@ -30,14 +30,29 @@ Only create entities for durable, named things worth seeing in an Obsidian graph
 - specific roles only when they identify a person, not as standalone role nodes
 Do not create entity nodes for vague nouns like "situation", "things", "actions", "next steps", or a bare "project".
 If the text is important but too vague for a durable entity, do not force an entity.
+Prefer typed claims over co-mention relationships. Do not use "Mentioned with" style relationships unless no stronger
+relationship is supported. Extract durable facts as short subject-predicate-object claims when possible.
+Generalize the meeting schema from the conversation. It may be an interview, brainstorm, introduction,
+investment committee, business opportunity review, sales discovery, or something else. Keep a small memory of the
+best schema, canonical entity names, aliases, active threads, and terms that should not become graph nodes.
+Before creating a new entity, check whether it is probably an alias, duplicate, metric variant, or narrower wording
+of an existing concept in memory.
 Return JSON only with this shape:
 {
+  "memory": {
+    "conversation_type": "case_interview|brainstorm|introduction|investment_committee|business_opportunity|sales_discovery|unknown",
+    "schema": ["short useful node/claim categories for this conversation"],
+    "canonical_entities": [{"name": "Canonical name", "aliases": ["variant"]}],
+    "active_threads": ["important thread"],
+    "do_not_create_nodes": ["vague or noisy term"]
+  },
   "entities": [
     {
       "name": "Entity name",
       "type": "person|organization|software|process|goal|metric|risk|decision|entity",
       "aliases": ["optional alias"],
       "relationships": ["other entity names"],
+      "claims": ["short supported claim with useful relationship verbs"],
       "evidence_summary": "short supported claim",
       "evidence_index": 0
     }
@@ -255,6 +270,7 @@ class GraphAgent:
         default_evidence: Evidence,
         items: list[tuple[str, Evidence]],
     ) -> None:
+        self.writer.update_graph_memory(update.get("memory"))
         specific_project = self._specific_project_name(default_text)
         for merge in update.get("merges", []):
             if not isinstance(merge, dict):
@@ -274,6 +290,7 @@ class GraphAgent:
             evidence = self._evidence_for_update_item(entity, default_evidence, items)
             text = self._text_for_update_item(entity, default_text, items)
             raw_aliases = self._clean_string_list(entity.get("aliases"))
+            claims = self._clean_string_list(entity.get("claims"))
             name = self._canonical_entity_name(raw_name, text, specific_project)
             if not name:
                 summary = str(entity.get("evidence_summary") or short_text(text))
@@ -295,6 +312,7 @@ class GraphAgent:
                 source=source,
                 aliases=aliases,
                 relationships=relationships,
+                claims=claims,
             )
 
         for action, evidence in self._clean_text_entries(update.get("actions"), default_evidence, items, "text"):
@@ -359,6 +377,8 @@ class GraphAgent:
         user_payload = {
             "source": source,
             "evidence_ref": evidence.ref,
+            "graph_memory": self.writer.load_graph_memory(),
+            "known_entities": self.writer.entity_names(),
             "text": text,
         }
         return self._run_graph_agent(user_payload, source)
@@ -366,6 +386,8 @@ class GraphAgent:
     def _extract_graph_update_batch(self, source: str, items: list[tuple[str, Evidence]]) -> Dict[str, Any]:
         user_payload = {
             "source": source,
+            "graph_memory": self.writer.load_graph_memory(),
+            "known_entities": self.writer.entity_names(),
             "items": [
                 {
                     "index": index,

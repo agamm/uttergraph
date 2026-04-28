@@ -31,7 +31,7 @@ Each meeting becomes its own Obsidian-compatible vault under `meetings/`:
 - `entities/` with flat wikilinked markdown files
 - `actions.md`, `open_ended.md`, and `summary.md`
 - `audio/` with raw WAV capture and queued chunks
-- `.uttergraph/` append-only event, audio, and graph queues
+- `.uttergraph/` append-only event queues and a small graph memory file
 
 ## Why It Works In Real Meetings
 

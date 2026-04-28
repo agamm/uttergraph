@@ -58,6 +58,10 @@ def test_meeting_writer_creates_vault_shape(tmp_path) -> None:
     assert (writer.root / "entities").is_dir()
     assert (writer.root / ".uttergraph" / "audio-queue.jsonl").exists()
     assert (writer.root / ".uttergraph" / "graph-queue.jsonl").exists()
+    assert (writer.root / ".uttergraph" / "graph-memory.json").exists()
+    graph_config = json.loads((writer.root / ".obsidian" / "graph.json").read_text(encoding="utf-8"))
+    assert "-path:transcript" in graph_config["search"]
+    assert graph_config["showOrphans"] is False
 
     evidence = writer.write_transcript_turn("We use HubSpot for intake.")
     writer.upsert_entity_markdown("HubSpot", "software", evidence, "Used for intake.", "meeting")
@@ -121,6 +125,60 @@ class FailingRunner:
     @staticmethod
     async def run(agent, prompt):  # type: ignore[no-untyped-def]
         raise AssertionError("manual merge corrections should not call the model")
+
+
+class ClaimMemoryRunner:
+    prompts: list[dict] = []
+
+    @classmethod
+    async def run(cls, agent, prompt):  # type: ignore[no-untyped-def]
+        cls.prompts.append(json.loads(prompt))
+        return FakeAgentResult(
+            json.dumps(
+                {
+                    "memory": {
+                        "conversation_type": "case_interview",
+                        "schema": ["Client", "Objective", "Metric", "Value lever"],
+                        "canonical_entities": [
+                            {"name": "Alaska Air Group", "aliases": ["Air Group", "Alaska"]}
+                        ],
+                        "active_threads": ["post merger value"],
+                        "do_not_create_nodes": ["generic value"],
+                    },
+                    "entities": [
+                        {
+                            "name": "Alaska Air Group",
+                            "type": "organization",
+                            "aliases": ["Air Group"],
+                            "relationships": [],
+                            "claims": ["Alaska Air Group acquired Hawaiian Holdings"],
+                            "evidence_summary": "Alaska Air Group acquired Hawaiian Holdings.",
+                        }
+                    ],
+                    "actions": [],
+                    "research_queries": [],
+                }
+            )
+        )
+
+
+def test_graph_agent_writes_claims_and_memory(tmp_path) -> None:
+    ClaimMemoryRunner.prompts = []
+    writer = MeetingWriter.create(tmp_path, "Mock Interview", "")
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=ClaimMemoryRunner)
+
+    evidence = writer.write_transcript_turn("Air Group has acquired Hawaiian Holdings.")
+    graph.process_transcript_turn(evidence.summary, evidence)
+
+    entity = (writer.entities_dir / "Alaska Air Group.md").read_text(encoding="utf-8")
+    assert "## Claims" in entity
+    assert "Alaska Air Group acquired Hawaiian Holdings. Evidence: [[transcript#^seg-000001]]" in entity
+    memory = writer.load_graph_memory()
+    assert memory["conversation_type"] == "case_interview"
+    assert "post merger value" in memory["active_threads"]
+    assert memory["canonical_entities"][0]["aliases"] == ["Air Group", "Alaska"]
+    assert ClaimMemoryRunner.prompts[0]["graph_memory"]["conversation_type"] == "unknown"
+    assert ClaimMemoryRunner.prompts[0]["known_entities"] == []
 
 
 def test_graph_agent_filters_generic_entities_to_open_ended(tmp_path) -> None:

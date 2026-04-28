@@ -77,6 +77,7 @@ class MeetingWriter:
         self.state_path = self.meta_dir / "state.json"
         self.audio_queue_path = self.meta_dir / "audio-queue.jsonl"
         self.graph_queue_path = self.meta_dir / "graph-queue.jsonl"
+        self.graph_memory_path = self.meta_dir / "graph-memory.json"
         self._lock = threading.RLock()
         self._state = self._load_state()
 
@@ -162,6 +163,12 @@ class MeetingWriter:
         self.events_path.touch()
         self.audio_queue_path.touch()
         self.graph_queue_path.touch()
+        if not self.graph_memory_path.exists():
+            self.graph_memory_path.write_text(
+                json.dumps(_empty_graph_memory(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        self._ensure_obsidian_graph_defaults()
 
     def _ensure_structure(self) -> None:
         for path in [
@@ -188,6 +195,12 @@ class MeetingWriter:
         self.events_path.touch()
         self.audio_queue_path.touch()
         self.graph_queue_path.touch()
+        if not self.graph_memory_path.exists():
+            self.graph_memory_path.write_text(
+                json.dumps(_empty_graph_memory(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        self._ensure_obsidian_graph_defaults()
 
     def _load_state(self) -> Dict[str, Any]:
         if not self.state_path.exists():
@@ -239,6 +252,47 @@ class MeetingWriter:
             if event.get("type") == "write_transcript_turn" and item_id:
                 item_ids.add(str(item_id))
         return item_ids
+
+    def entity_names(self) -> List[str]:
+        if not self.entities_dir.exists():
+            return []
+        return sorted(path.stem for path in self.entities_dir.glob("*.md"))
+
+    def load_graph_memory(self) -> Dict[str, Any]:
+        if not self.graph_memory_path.exists():
+            return _empty_graph_memory()
+        try:
+            value = json.loads(self.graph_memory_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return _empty_graph_memory()
+        return value if isinstance(value, dict) else _empty_graph_memory()
+
+    def update_graph_memory(self, memory: Any) -> None:
+        if not isinstance(memory, dict):
+            return
+        with self._lock:
+            current = self.load_graph_memory()
+            conversation_type = str(memory.get("conversation_type") or "").strip()
+            if conversation_type and conversation_type != "unknown":
+                current["conversation_type"] = safe_obsidian_name(conversation_type, fallback="unknown")
+            current["schema"] = _merge_text_list(current.get("schema"), memory.get("schema"), limit=12)
+            current["active_threads"] = _merge_text_list(
+                current.get("active_threads"),
+                memory.get("active_threads"),
+                limit=12,
+            )
+            current["do_not_create_nodes"] = _merge_text_list(
+                current.get("do_not_create_nodes"),
+                memory.get("do_not_create_nodes"),
+                limit=40,
+            )
+            current["canonical_entities"] = _merge_canonical_entities(
+                current.get("canonical_entities"),
+                memory.get("canonical_entities"),
+                limit=80,
+            )
+            self.graph_memory_path.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            self.append_event({"type": "graph_memory.updated", "path": str(self.graph_memory_path)})
 
     def record_status(self, status: str, detail: str = "") -> None:
         with self._lock:
@@ -389,15 +443,18 @@ class MeetingWriter:
         source: str,
         aliases: Optional[Iterable[str]] = None,
         relationships: Optional[Iterable[str]] = None,
+        claims: Optional[Iterable[str]] = None,
     ) -> Path:
         with self._lock:
             clean_name = safe_obsidian_name(name)
             path = self.entities_dir / (clean_name + ".md")
             aliases = [safe_obsidian_name(alias) for alias in (aliases or []) if alias.strip()]
             relationships = [safe_obsidian_name(item) for item in (relationships or []) if item.strip()]
+            claims = [short_text(claim, limit=240).rstrip(".") for claim in (claims or []) if claim.strip()]
             evidence_line = f"- {evidence.ref} {short_text(evidence_summary)}"
+            claim_lines = [f"- {claim}. Evidence: {evidence.ref}" for claim in claims if claim]
             relationship_lines = [
-                f"- Mentioned with {wikilink(other)}. Evidence: {evidence.ref}"
+                f"- Related to {wikilink(other)}. Evidence: {evidence.ref}"
                 for other in relationships
                 if other != clean_name
             ]
@@ -412,6 +469,10 @@ class MeetingWriter:
                 if evidence.ref not in content:
                     content = self._append_to_section(content, "## Evidence", evidence_line)
                     changed = True
+                for line in claim_lines:
+                    if line not in content:
+                        content = self._append_to_section(content, "## Claims", line)
+                        changed = True
                 for line in relationship_lines:
                     if line not in content:
                         content = self._append_to_section(content, "## Relationships", line)
@@ -426,6 +487,9 @@ class MeetingWriter:
                 rel_block = ""
                 if relationship_lines:
                     rel_block = "\n".join(relationship_lines) + "\n"
+                claim_block = ""
+                if claim_lines:
+                    claim_block = "\n".join(claim_lines) + "\n"
                 path.write_text(
                     "---\n"
                     f"type: {entity_type}\n"
@@ -436,6 +500,8 @@ class MeetingWriter:
                     f"# {clean_name}\n\n"
                     "## Evidence\n\n"
                     f"{evidence_line}\n\n"
+                    "## Claims\n\n"
+                    f"{claim_block}\n"
                     "## Relationships\n\n"
                     f"{rel_block}",
                     encoding="utf-8",
@@ -551,6 +617,30 @@ class MeetingWriter:
         prefix = "" if section.endswith("\n") else "\n"
         return content[:insert_at] + prefix + line + "\n" + content[insert_at:]
 
+    def _ensure_obsidian_graph_defaults(self) -> None:
+        obsidian_dir = self.root / ".obsidian"
+        obsidian_dir.mkdir(exist_ok=True)
+        graph_path = obsidian_dir / "graph.json"
+        defaults = _obsidian_graph_defaults()
+        if not graph_path.exists():
+            graph_path.write_text(json.dumps(defaults, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return
+        try:
+            config = json.loads(graph_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            graph_path.write_text(json.dumps(defaults, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            return
+        if not isinstance(config, dict):
+            config = {}
+        changed = False
+        for key, value in defaults.items():
+            if key not in config or key in {"search", "showOrphans", "hideUnresolved"}:
+                if config.get(key) != value:
+                    config[key] = value
+                    changed = True
+        if changed:
+            graph_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
     def try_open_obsidian(self) -> bool:
         if sys.platform != "darwin":
             say("Obsidian launch skipped: not macOS. Meeting directory: " + str(self.root))
@@ -640,6 +730,85 @@ def _obsidian_file_uri(path: Path) -> str:
 
 def _obsidian_vault_file_uri(vault_name: str, file_name: str) -> str:
     return "obsidian://open?vault=" + quote(vault_name, safe="") + "&file=" + quote(file_name, safe="")
+
+
+def _empty_graph_memory() -> Dict[str, Any]:
+    return {
+        "conversation_type": "unknown",
+        "schema": [],
+        "canonical_entities": [],
+        "active_threads": [],
+        "do_not_create_nodes": [],
+    }
+
+
+def _merge_text_list(existing: Any, incoming: Any, limit: int) -> List[str]:
+    values: List[str] = []
+    for source in [existing, incoming]:
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            text = safe_obsidian_name(str(item), fallback="").strip()
+            if text and text.casefold() not in {value.casefold() for value in values}:
+                values.append(text)
+    return values[-limit:]
+
+
+def _merge_canonical_entities(existing: Any, incoming: Any, limit: int) -> List[Dict[str, Any]]:
+    merged: Dict[str, set[str]] = {}
+    for source in [existing, incoming]:
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            if not isinstance(item, dict):
+                continue
+            name = safe_obsidian_name(str(item.get("name") or ""), fallback="").strip()
+            if not name:
+                continue
+            aliases = merged.setdefault(name, set())
+            raw_aliases = item.get("aliases")
+            if isinstance(raw_aliases, list):
+                for alias in raw_aliases:
+                    clean_alias = safe_obsidian_name(str(alias), fallback="").strip()
+                    if clean_alias and clean_alias.casefold() != name.casefold():
+                        aliases.add(clean_alias)
+    results = [{"name": name, "aliases": sorted(aliases)} for name, aliases in merged.items()]
+    return results[-limit:]
+
+
+def _obsidian_graph_defaults() -> Dict[str, Any]:
+    support_filter = " ".join(
+        [
+            "-path:transcript",
+            "-path:notes",
+            "-path:actions",
+            "-path:summary",
+            "-path:open_ended",
+            "-path:graph",
+        ]
+    )
+    return {
+        "collapse-filter": True,
+        "search": support_filter,
+        "showTags": False,
+        "showAttachments": False,
+        "hideUnresolved": True,
+        "showOrphans": False,
+        "collapse-color-groups": True,
+        "colorGroups": [],
+        "collapse-display": True,
+        "showArrow": False,
+        "textFadeMultiplier": 0,
+        "nodeSizeMultiplier": 1,
+        "lineSizeMultiplier": 1,
+        "collapse-forces": True,
+        "centerStrength": 0.518713248970312,
+        "repelStrength": 10,
+        "linkStrength": 1,
+        "linkDistance": 250,
+        "scale": 1,
+        "close": False,
+    }
 
 
 def _prune_old_uttergraph_vaults(vaults: Dict[str, Any], current_root: Path) -> None:

@@ -63,7 +63,8 @@ First version:
     ├── state.json
     ├── events.jsonl
     ├── audio-queue.jsonl
-    └── graph-queue.jsonl
+    ├── graph-queue.jsonl
+    └── graph-memory.json
 ```
 
 `transcript.md` contains speech transcript with block IDs.
@@ -80,7 +81,7 @@ First version:
 
 `audio/` contains raw local meeting audio and any chunk files needed for queue/recovery.
 
-`.uttergraph/` contains implementation state and append-only logs for audio and graph work.
+`.uttergraph/` contains implementation state, append-only logs for audio and graph work, and the graph agent's small rolling memory.
 
 ## Live Pipeline
 
