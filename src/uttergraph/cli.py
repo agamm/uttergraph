@@ -12,9 +12,9 @@ from dotenv import load_dotenv
 
 from .audio import AudioRecorder, choose_input_device
 from .console import LiveTerminal, SetupTerminal, say, set_live_ui, show_action_busy
+from .dictation import DictationConfig, DictationTranscriber
 from .graph import GraphAgent, GraphWorker
 from .meeting import MeetingWriter
-from .realtime import RealtimeConfig, RealtimeTranscriber
 
 
 STOP_PHRASES = {
@@ -54,20 +54,9 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser.add_argument("--new", action="store_true", help="start a new meeting instead of resuming a paused one")
     start_parser.add_argument("--no-obsidian", action="store_true", help="do not try to open Obsidian")
     start_parser.add_argument("--chunk-ms", type=int, default=None, help=argparse.SUPPRESS)
-    start_parser.add_argument("--stream-commit-ms", type=int, default=None, help=argparse.SUPPRESS)
     start_parser.add_argument("--language", default=None, help=argparse.SUPPRESS)
     start_parser.add_argument(
-        "--realtime-model",
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    start_parser.add_argument(
-        "--transcription-model",
-        default=None,
-        help=argparse.SUPPRESS,
-    )
-    start_parser.add_argument(
-        "--realtime-url",
+        "--dictation-model",
         default=None,
         help=argparse.SUPPRESS,
     )
@@ -98,13 +87,17 @@ def start(args: argparse.Namespace) -> int:
             context = writer.context
             setup.message("Resuming meeting: " + title + "\n" + str(writer.root), title="Meeting")
         else:
-            default_title = suggested_title or "Untitled Meeting"
-            title = args.title or setup.ask(
-                "Meeting title/client",
-                default=default_title,
-                title="Meeting",
-                detail="Create a local Obsidian vault for this meeting.",
-            ).strip() or "Untitled Meeting"
+            if args.title:
+                title = args.title
+            elif suggested_title:
+                title = suggested_title
+            else:
+                title = setup.ask(
+                    "Meeting title/client",
+                    default="Untitled Meeting",
+                    title="Meeting",
+                    detail="Create a local Obsidian vault for this meeting.",
+                ).strip() or "Untitled Meeting"
             context = args.context
             if context is None:
                 context = setup.ask(
@@ -116,7 +109,7 @@ def start(args: argparse.Namespace) -> int:
             writer = MeetingWriter.create(meetings_dir=meetings_dir, title=title, context=context)
             setup.message("Started meeting: " + title + "\n" + str(writer.root), title="Meeting")
 
-        device = choose_input_device(args.input_device, prompt=setup.ask)
+        device = choose_input_device(args.input_device, prompt=setup.ask, selector=setup.select)
         setup.message("Using audio input: " + device.name, title="Audio Input")
     except BaseException:
         setup.stop()
@@ -140,22 +133,12 @@ def start(args: argparse.Namespace) -> int:
     )
     graph = GraphWorker(graph_agent)
     recorder = AudioRecorder(writer=writer, device=device, chunk_ms=_chunk_ms(args))
-    config = RealtimeConfig(
+    config = DictationConfig(
         api_key=api_key,
-        realtime_model=args.realtime_model or os.environ.get("UTTERGRAPH_REALTIME_MODEL", "gpt-realtime"),
-        transcription_model=args.transcription_model
-        or os.environ.get("UTTERGRAPH_TRANSCRIPTION_MODEL", "gpt-4o-transcribe"),
+        model=args.dictation_model or os.environ.get("UTTERGRAPH_DICTATION_MODEL", "gpt-4o-transcribe-diarize"),
         language=args.language or os.environ.get("UTTERGRAPH_LANGUAGE", "en"),
-        prompt=_transcription_prompt(context),
-        realtime_url=args.realtime_url or os.environ.get("UTTERGRAPH_REALTIME_URL", ""),
-        rotate_after_seconds=_rotate_after_seconds(),
-        stream_commit_ms=_stream_commit_ms(args),
-        noise_reduction=os.environ.get("UTTERGRAPH_NOISE_REDUCTION", "far_field"),
-        vad_threshold=_vad_threshold(),
-        vad_silence_duration_ms=_vad_silence_duration_ms(),
-        min_transcript_logprob=_min_transcript_logprob(),
     )
-    transcriber = RealtimeTranscriber(
+    transcriber = DictationTranscriber(
         incoming_chunks=recorder.transcription_queue,
         queue_log=recorder.queue_log,
         writer=writer,
@@ -210,14 +193,23 @@ def start(args: argparse.Namespace) -> int:
         stop_reason = "paused"
     finally:
         cleaning_up = True
-        signal.signal(signal.SIGINT, handle_sigint)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         say("Stopping local recorder...")
         recorder.stop()
-        say("Flushing realtime transcription...")
-        transcriber.stop()
+        drain_dictation = stop_reason == "stopped"
+        if drain_dictation:
+            say("Finishing dictation transcription...")
+        else:
+            say("Pausing dictation; queued audio will resume next time...")
+        dictation_finished = transcriber.stop(
+            timeout=120.0 if drain_dictation else 1.0,
+            drain=drain_dictation,
+        )
+        if not dictation_finished:
+            say("Dictation still has pending audio; it will retry when you resume.")
         say("Finishing queued graph updates...")
-        graph_finished = graph.stop()
-        if graph_finished:
+        graph_finished = graph.stop(timeout=300.0 if stop_reason == "stopped" else 3.0)
+        if graph_finished and stop_reason == "stopped":
             say("Writing meeting summary...")
             try:
                 show_action_busy("Writing meeting summary...")
@@ -228,8 +220,9 @@ def start(args: argparse.Namespace) -> int:
             finally:
                 show_action_busy(None)
         else:
-            say("Skipped summary because graph updates are still running.")
-            writer.append_event({"type": "summary.skipped_graph_pending"})
+            if stop_reason == "stopped":
+                say("Skipped summary because graph updates are still running.")
+                writer.append_event({"type": "summary.skipped_graph_pending"})
             summary = None
         if summary:
             ui.show_summary(summary)
@@ -249,24 +242,12 @@ def start(args: argparse.Namespace) -> int:
 
 
 def _chunk_ms(args: argparse.Namespace) -> int:
-    raw_value = args.chunk_ms or os.environ.get("UTTERGRAPH_CHUNK_MS", "500")
+    raw_value = args.chunk_ms or os.environ.get("UTTERGRAPH_CHUNK_MS", "5000")
     try:
         value = int(raw_value)
     except (TypeError, ValueError):
-        return 250
-    return max(50, value)
-
-
-def _transcription_prompt(context: str) -> str:
-    prompt = (
-        "Live physical meeting transcription. Transcribe only clear spoken words from the meeting. "
-        "If the audio is silence, background noise, music, or unrelated distant speech, do not invent text. "
-        "Preserve names, project names, and technical terms when they are clear."
-    )
-    clean_context = context.strip()
-    if clean_context:
-        prompt += "\nMeeting context: " + clean_context
-    return prompt
+        return 5000
+    return max(1000, value)
 
 
 def _choose_resume_or_new(
@@ -324,51 +305,3 @@ def _choose_resume_or_new(
             say("Please enter 1, 2, or 3.")
         else:
             detail = "Please enter 1, 2, or 3.\nFound paused meeting: " + latest_title + "\n" + str(latest_root)
-
-
-def _rotate_after_seconds() -> int:
-    raw_value = os.environ.get("UTTERGRAPH_REALTIME_ROTATE_SECONDS", "3000")
-    try:
-        value = int(raw_value)
-    except (TypeError, ValueError):
-        return 3000
-    return max(600, value)
-
-
-def _stream_commit_ms(args: argparse.Namespace) -> int:
-    raw_value = args.stream_commit_ms
-    if raw_value is None:
-        raw_value = os.environ.get("UTTERGRAPH_REALTIME_COMMIT_MS", "0")
-    try:
-        value = int(raw_value)
-    except (TypeError, ValueError):
-        return 0
-    if value <= 0:
-        return 0
-    return max(500, value)
-
-
-def _vad_threshold() -> float:
-    raw_value = os.environ.get("UTTERGRAPH_VAD_THRESHOLD", "0.65")
-    try:
-        value = float(raw_value)
-    except (TypeError, ValueError):
-        return 0.65
-    return min(max(value, 0.0), 1.0)
-
-
-def _vad_silence_duration_ms() -> int:
-    raw_value = os.environ.get("UTTERGRAPH_VAD_SILENCE_MS", "500")
-    try:
-        value = int(raw_value)
-    except (TypeError, ValueError):
-        return 500
-    return max(200, value)
-
-
-def _min_transcript_logprob() -> float:
-    raw_value = os.environ.get("UTTERGRAPH_MIN_TRANSCRIPT_LOGPROB", "-2.0")
-    try:
-        return float(raw_value)
-    except (TypeError, ValueError):
-        return -2.0

@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 
 import uttergraph.meeting as meeting_module
-from uttergraph.cli import _choose_resume_or_new, _transcription_prompt
+from uttergraph.cli import _choose_resume_or_new
 from uttergraph.graph import GraphAgent
 from uttergraph.meeting import MeetingWriter, safe_obsidian_name, slugify
 
@@ -216,13 +216,6 @@ def test_choose_resume_or_new_selector_options_and_delete_title(tmp_path) -> Non
     assert seen["options"][0][1] == "Resume paused meeting"
     assert seen["options"][1][1] == "Delete and start new"
     assert not writer.root.exists()
-
-
-def test_transcription_prompt_includes_noise_guidance_and_context() -> None:
-    prompt = _transcription_prompt("Patrick project")
-
-    assert "do not invent text" in prompt
-    assert "Meeting context: Patrick project" in prompt
 
 
 def test_try_open_obsidian_uses_direct_app_path(monkeypatch, tmp_path) -> None:

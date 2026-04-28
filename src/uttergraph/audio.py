@@ -14,7 +14,7 @@ from .console import say
 from .meeting import MeetingWriter, now_iso
 
 
-REALTIME_SAMPLE_RATE = 24000
+DEFAULT_SAMPLE_RATE = 24000
 
 
 @dataclass(frozen=True)
@@ -51,14 +51,18 @@ def list_input_devices() -> List[InputDevice]:
             InputDevice(
                 index=index,
                 name=str(device.get("name", "Input " + str(index))),
-                default_samplerate=int(round(float(device.get("default_samplerate", REALTIME_SAMPLE_RATE)))),
+                default_samplerate=int(round(float(device.get("default_samplerate", DEFAULT_SAMPLE_RATE)))),
                 max_input_channels=channels,
             )
         )
     return devices
 
 
-def choose_input_device(preselected: Optional[str] = None, prompt=None) -> InputDevice:  # type: ignore[no-untyped-def]
+def choose_input_device(  # type: ignore[no-untyped-def]
+    preselected: Optional[str] = None,
+    prompt=None,
+    selector=None,
+) -> InputDevice:
     devices = list_input_devices()
     if not devices:
         raise RuntimeError("No audio input devices were found.")
@@ -86,6 +90,31 @@ def choose_input_device(preselected: Optional[str] = None, prompt=None) -> Input
         _format_input_device(device, position=index + 1, default_index=default_index)
         for index, device in enumerate(devices)
     ]
+    if selector is not None:
+        choices = [
+            (
+                str(index + 1),
+                device.name,
+                f"device id {device.index}, {device.max_input_channels} ch, {device.default_samplerate} Hz",
+            )
+            for index, device in enumerate(devices)
+        ]
+        default_choice = ""
+        for index, device in enumerate(devices):
+            if device.index == default_index:
+                default_choice = str(index + 1)
+                break
+        choice = selector(
+            "Choose input source",
+            options=choices,
+            default=default_choice or "1",
+            title="Audio Input",
+            detail="Select the microphone/source for this meeting.",
+        ).strip()
+        device = _device_from_numeric_choice(devices, choice or default_choice or "1", prefer_position=True)
+        if device is not None:
+            return device
+
     if prompt is None:
         say("Audio input sources:")
         for option in options:
@@ -181,8 +210,7 @@ class AudioQueueLog:
                 "duration_ms": chunk.duration_ms,
                 "bytes": chunk.bytes_count,
                 "source_sample_rate": source_sample_rate,
-                "realtime_sample_rate": REALTIME_SAMPLE_RATE,
-                "format": "pcm16-mono",
+                "format": "wav/pcm16-mono",
             }
         )
 
@@ -239,11 +267,13 @@ class AudioRecorder:
         self,
         writer: MeetingWriter,
         device: InputDevice,
-        chunk_ms: int = 500,
+        chunk_ms: int = 5000,
+        capture_block_ms: int = 250,
     ) -> None:
         self.writer = writer
         self.device = device
         self.chunk_ms = chunk_ms
+        self.capture_block_ms = capture_block_ms
         self.queue_log = AudioQueueLog(writer.audio_queue_path)
         self.transcription_queue: "queue.Queue[QueuedAudioChunk]" = queue.Queue()
         self._raw_queue: "queue.Queue[Optional[bytes]]" = queue.Queue()
@@ -263,8 +293,8 @@ class AudioRecorder:
                 "Missing sounddevice. Install dependencies with `uv sync` or run `uv run uttergraph start`."
             ) from exc
 
-        sample_rate = self.device.default_samplerate or REALTIME_SAMPLE_RATE
-        blocksize = max(1, int(sample_rate * self.chunk_ms / 1000))
+        sample_rate = self.device.default_samplerate or DEFAULT_SAMPLE_RATE
+        blocksize = max(1, int(sample_rate * self.capture_block_ms / 1000))
         self._wave = wave.open(str(self.raw_wav_path), "wb")
         self._wave.setnchannels(1)
         self._wave.setsampwidth(2)
@@ -321,8 +351,8 @@ class AudioRecorder:
 
     def _existing_chunk_counter(self) -> int:
         highest = 0
-        pattern = re.compile(r"chunk-(\d+)\.pcm$")
-        for path in self.writer.chunks_dir.glob("chunk-*.pcm"):
+        pattern = re.compile(r"chunk-(\d+)\.wav$")
+        for path in self.writer.chunks_dir.glob("chunk-*.wav"):
             match = pattern.match(path.name)
             if not match:
                 continue
@@ -336,19 +366,27 @@ class AudioRecorder:
 
     def _consume_loop(self) -> None:
         try:
-            source_rate = self.device.default_samplerate or REALTIME_SAMPLE_RATE
+            source_rate = self.device.default_samplerate or DEFAULT_SAMPLE_RATE
+            chunk_bytes = max(2, int(source_rate * 2 * self.chunk_ms / 1000))
+            pending = bytearray()
             while not self._stop_event.is_set():
                 item = self._raw_queue.get()
                 if item is None:
                     break
-                self._write_chunk(item, source_rate)
+                self._write_raw(item)
+                pending.extend(item)
+                pending = self._flush_ready_chunks(pending, chunk_bytes, source_rate)
             while True:
                 try:
                     item = self._raw_queue.get_nowait()
                 except queue.Empty:
                     break
                 if item is not None:
-                    self._write_chunk(item, source_rate)
+                    self._write_raw(item)
+                    pending.extend(item)
+                    pending = self._flush_ready_chunks(pending, chunk_bytes, source_rate)
+            if pending:
+                self._write_chunk(bytes(pending), source_rate)
         except Exception as exc:
             self._error = exc
             try:
@@ -356,43 +394,37 @@ class AudioRecorder:
             except Exception:
                 pass
 
-    def _write_chunk(self, raw_pcm: bytes, source_rate: int) -> None:
+    def _write_raw(self, raw_pcm: bytes) -> None:
         if self._wave is not None:
             self._wave.writeframes(raw_pcm)
 
-        realtime_pcm = resample_pcm16_mono(raw_pcm, source_rate, REALTIME_SAMPLE_RATE)
+    def _flush_ready_chunks(self, pending: bytearray, chunk_bytes: int, source_rate: int) -> bytearray:
+        while len(pending) >= chunk_bytes:
+            raw_pcm = bytes(pending[:chunk_bytes])
+            del pending[:chunk_bytes]
+            self._write_chunk(raw_pcm, source_rate)
+        return pending
+
+    def _write_chunk(self, raw_pcm: bytes, source_rate: int) -> None:
         self._chunk_counter += 1
         chunk_id = "chunk-" + str(self._chunk_counter).zfill(8)
-        chunk_path = self.writer.chunks_dir / (chunk_id + ".pcm")
-        chunk_path.write_bytes(realtime_pcm)
-        duration_ms = int(round((len(realtime_pcm) / 2) / REALTIME_SAMPLE_RATE * 1000))
+        chunk_path = self.writer.chunks_dir / (chunk_id + ".wav")
+        write_wav(chunk_path, raw_pcm, source_rate)
+        duration_ms = int(round((len(raw_pcm) / 2) / source_rate * 1000))
         chunk = QueuedAudioChunk(
             chunk_id=chunk_id,
             path=chunk_path,
             queued_at=datetime.now().isoformat(timespec="milliseconds"),
             duration_ms=duration_ms,
-            bytes_count=len(realtime_pcm),
+            bytes_count=chunk_path.stat().st_size,
         )
         self.queue_log.mark_queued(chunk, source_sample_rate=source_rate)
         self.transcription_queue.put(chunk)
 
 
-def resample_pcm16_mono(pcm_bytes: bytes, source_rate: int, target_rate: int) -> bytes:
-    if source_rate == target_rate or not pcm_bytes:
-        return pcm_bytes
-    try:
-        import numpy as np
-    except ImportError as exc:
-        raise RuntimeError(
-            "Missing numpy, which is required to resample audio for OpenAI Realtime transcription."
-        ) from exc
-
-    samples = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32)
-    if len(samples) == 0:
-        return b""
-    target_len = max(1, int(round(len(samples) * target_rate / source_rate)))
-    old_positions = np.linspace(0.0, 1.0, num=len(samples), endpoint=False)
-    new_positions = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
-    resampled = np.interp(new_positions, old_positions, samples)
-    clipped = np.clip(resampled, -32768, 32767).astype("<i2")
-    return clipped.tobytes()
+def write_wav(path: Path, raw_pcm: bytes, sample_rate: int) -> None:
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(raw_pcm)

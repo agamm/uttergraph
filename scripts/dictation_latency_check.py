@@ -39,8 +39,10 @@ def main() -> int:
         request["chunking_strategy"] = args.chunking_strategy
     if args.known_speaker:
         names, references = load_known_speakers(args.known_speaker)
-        request["known_speaker_names"] = names
-        request["known_speaker_references"] = references
+        request["extra_body"] = {
+            "known_speaker_names": names,
+            "known_speaker_references": references,
+        }
 
     if args.rolling_window_seconds and not args.audio_file:
         return record_rolling(args, client, request)

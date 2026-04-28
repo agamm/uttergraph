@@ -10,15 +10,15 @@ Uttergraph is a local CLI meeting tool. The first product surface is:
 uttergraph start
 ```
 
-The tool records a live physical meeting, streams transcription in real time, and writes an Obsidian-compatible knowledge graph inside a new directory for that meeting.
+The tool records a live physical meeting, uploads rolling local audio chunks for diarized dictation, and writes an Obsidian-compatible knowledge graph inside a new directory for that meeting.
 
 Each meeting is its own Obsidian vault/directory. Do not build global cross-meeting graph behavior for MVP.
 
 ## MVP Decisions
 
-- Use OpenAI Realtime transcription as the live transcription path.
+- Use OpenAI Speech to text diarized transcription as the live transcription path.
 - Save raw audio separately from the transcript.
-- Do not run a second live diarization/transcription path in MVP.
+- Do not run a second live transcription path in MVP.
 - Do not build a post-meeting proposed-fixes/todo workflow in MVP.
 - Auto-write graph files. Do not require user approval before every entity/relationship write.
 - Keep entity files flat under `entities/`.
@@ -34,7 +34,7 @@ Prefer the simplest durable design that can survive a real meeting:
 - local files over a database
 - append-only event logs over complex mutable state
 - flat entity files over nested taxonomies
-- one live transcription path over redundant live pipelines
+- one live dictation path over redundant live pipelines
 - natural-language CLI input over command grammar
 
 Avoid adding abstractions until a repeated implementation pain is visible.
@@ -56,19 +56,20 @@ Implementation rules:
 
 Current docs-sensitive choices:
 
-- For Realtime transcription sessions, use OpenAI-ready PCM at 24 kHz mono.
-- Stream small chunks through `input_audio_buffer.append`.
-- Keep chunks far below Realtime append limits.
-- The regular Transcriptions API has file upload limits; use it only for later recovery/catch-up features, not the live MVP.
+- For diarized transcription, use `gpt-4o-transcribe-diarize` through `/v1/audio/transcriptions`.
+- Request `response_format="diarized_json"`, `stream=true`, and `chunking_strategy="auto"`.
+- Upload rolling local WAV chunks from the durable audio queue; keep chunks short enough for latency and well below file limits.
+- Speaker-aware streaming emits completed `transcript.text.segment` events; partial deltas do not have final speaker labels.
+- `gpt-4o-transcribe-diarize` is only available through the Transcriptions API.
 
 ## Speaker Handling
 
 Speaker identity is conservative in MVP.
 
-- Initial labels may be `Unknown speaker` or `Me`.
+- Initial labels may be `Unknown speaker`, `Speaker A`, `Speaker B`, or similar model labels.
 - The agent can update names from natural-language user input such as `other speaker is Sarah`.
 - Do not imply strong speaker truth from a single physical-room microphone.
-- Do not add live diarization as a second path in MVP.
+- Do not add a second live diarization path in MVP.
 
 ## Agent Rules
 
@@ -147,9 +148,8 @@ If launch fails, print the meeting directory path and continue. Obsidian is conv
 
 Recheck current docs when implementing API-sensitive behavior:
 
-- OpenAI Realtime transcription: https://developers.openai.com/api/docs/guides/realtime-transcription
-- OpenAI Realtime conversations/audio streaming: https://developers.openai.com/api/docs/guides/realtime-conversations
 - OpenAI Speech to text: https://developers.openai.com/api/docs/guides/speech-to-text
+- OpenAI gpt-4o-transcribe-diarize model: https://developers.openai.com/api/docs/models/gpt-4o-transcribe-diarize
 - OpenAI Agents SDK: https://developers.openai.com/api/docs/guides/agents
 - OpenAI Web search tool: https://developers.openai.com/api/docs/guides/tools-web-search
 - Obsidian basic syntax: https://obsidian.md/help/syntax
