@@ -7,10 +7,12 @@ import queue
 import re
 import threading
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 from .console import show_action_busy
-from .meeting import Evidence, MeetingWriter, safe_obsidian_name, short_text
+from .meeting import Evidence, MeetingWriter, now_iso, safe_obsidian_name, short_text
 
 
 GRAPH_AGENT_INSTRUCTIONS = """You are the Uttergraph meeting graph writer.
@@ -36,16 +38,19 @@ Return JSON only with this shape:
       "type": "person|organization|software|process|goal|metric|risk|decision|entity",
       "aliases": ["optional alias"],
       "relationships": ["other entity names"],
-      "evidence_summary": "short supported claim"
+      "evidence_summary": "short supported claim",
+      "evidence_index": 0
     }
   ],
   "merges": [
-    {"from": "incorrect or duplicate entity", "to": "canonical entity"}
+    {"from": "incorrect or duplicate entity", "to": "canonical entity", "evidence_index": 0}
   ],
-  "actions": ["task text"],
-  "research_queries": ["external lookup requested by the user"]
+  "actions": [{"text": "task text", "evidence_index": 0}],
+  "research_queries": [{"query": "external lookup requested by the user", "evidence_index": 0}]
 }
 
+For single-item input, evidence_index is optional.
+For batch input with an "items" array, set evidence_index to the most relevant item index.
 Use research_queries only when the input explicitly asks to look up, research, or find out external information.
 """
 
@@ -85,6 +90,98 @@ GENERIC_ENTITY_NAMES = {
 }
 
 
+@dataclass(frozen=True)
+class GraphTask:
+    task_id: str
+    source: str
+    text: str
+    evidence: Evidence
+
+
+class GraphQueueLog:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._queued: Dict[str, Dict[str, Any]] = {}
+        self._done: set[str] = set()
+        self._order: list[str] = []
+
+    def enqueue(self, task: GraphTask) -> bool:
+        with self._lock:
+            self._ensure_loaded_locked()
+            if task.task_id in self._done or task.task_id in self._queued:
+                return False
+            event = {
+                "type": "queued",
+                "task_id": task.task_id,
+                "source": task.source,
+                "text": task.text,
+                "evidence": _evidence_to_dict(task.evidence),
+            }
+            self._queued[task.task_id] = event
+            self._order.append(task.task_id)
+        self._append(event)
+        return True
+
+    def mark_done(self, task_ids: Iterable[str]) -> None:
+        for task_id in task_ids:
+            with self._lock:
+                self._ensure_loaded_locked()
+                self._done.add(task_id)
+            self._append({"type": "done", "task_id": task_id})
+
+    def pending_tasks(self) -> list[GraphTask]:
+        with self._lock:
+            self._ensure_loaded_locked()
+            tasks = []
+            for task_id in self._order:
+                if task_id in self._done:
+                    continue
+                event = self._queued.get(task_id)
+                if event is None:
+                    continue
+                tasks.append(
+                    GraphTask(
+                        task_id=task_id,
+                        source=str(event.get("source") or "meeting"),
+                        text=str(event.get("text") or ""),
+                        evidence=_evidence_from_dict(event.get("evidence")),
+                    )
+                )
+            return tasks
+
+    def _append(self, event: Dict[str, Any]) -> None:
+        payload = dict(event)
+        payload.setdefault("created_at", now_iso())
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, sort_keys=True) + "\n")
+
+    def _ensure_loaded_locked(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        if not self.path.exists():
+            return
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            task_id = str(event.get("task_id") or "")
+            if not task_id:
+                continue
+            if event.get("type") == "queued":
+                if task_id not in self._queued:
+                    self._order.append(task_id)
+                self._queued[task_id] = event
+            elif event.get("type") == "done":
+                self._done.add(task_id)
+
+
 class GraphAgent:
     """OpenAI-backed graph extractor that applies local file side effects."""
 
@@ -117,6 +214,23 @@ class GraphAgent:
     def process_transcript_turn(self, text: str, evidence: Evidence) -> None:
         self._process(text, evidence, source="meeting")
 
+    def process_transcript_batch(self, items: list[tuple[str, Evidence]]) -> None:
+        if not items:
+            return
+        if len(items) == 1:
+            text, evidence = items[0]
+            self.process_transcript_turn(text, evidence)
+            return
+        update = self._extract_graph_update_batch(source="meeting", items=items)
+        combined_text = "\n".join(text for text, _ in items)
+        self._apply_update(
+            update=update,
+            source="meeting",
+            default_text=combined_text,
+            default_evidence=items[0][1],
+            items=items,
+        )
+
     def process_manual_note(self, text: str, evidence: Evidence) -> None:
         self._process(text, evidence, source="manual")
 
@@ -124,19 +238,41 @@ class GraphAgent:
         if source == "manual" and self._apply_manual_merge_note(text, evidence):
             return
         update = self._extract_graph_update(text=text, source=source, evidence=evidence)
-        specific_project = self._specific_project_name(text)
+        self._apply_update(
+            update=update,
+            source=source,
+            default_text=text,
+            default_evidence=evidence,
+            items=[(text, evidence)],
+        )
+
+    def _apply_update(
+        self,
+        *,
+        update: Dict[str, Any],
+        source: str,
+        default_text: str,
+        default_evidence: Evidence,
+        items: list[tuple[str, Evidence]],
+    ) -> None:
+        specific_project = self._specific_project_name(default_text)
         for merge in update.get("merges", []):
             if not isinstance(merge, dict):
                 continue
             from_name = str(merge.get("from", "")).strip()
             to_name = str(merge.get("to", "")).strip()
             if from_name and to_name:
+                evidence = self._evidence_for_update_item(merge, default_evidence, items)
                 self.writer.merge_entity(from_name, to_name, evidence)
 
         for entity in update.get("entities", []):
+            if not isinstance(entity, dict):
+                continue
             raw_name = str(entity.get("name", "")).strip()
             if not raw_name:
                 continue
+            evidence = self._evidence_for_update_item(entity, default_evidence, items)
+            text = self._text_for_update_item(entity, default_text, items)
             raw_aliases = self._clean_string_list(entity.get("aliases"))
             name = self._canonical_entity_name(raw_name, text, specific_project)
             if not name:
@@ -146,12 +282,11 @@ class GraphAgent:
             aliases = list(raw_aliases)
             if safe_obsidian_name(raw_name) != name:
                 aliases.append(raw_name)
-            relationships = [
-                relationship
-                for relationship in self._clean_string_list(entity.get("relationships"))
-                if self._canonical_entity_name(relationship, text, specific_project)
-                and self._canonical_entity_name(relationship, text, specific_project) != name
-            ]
+            relationships = []
+            for relationship in self._clean_string_list(entity.get("relationships")):
+                canonical = self._canonical_entity_name(relationship, text, specific_project)
+                if canonical and canonical != name:
+                    relationships.append(canonical)
             self.writer.upsert_entity_markdown(
                 name=name,
                 entity_type=self._clean_type(entity.get("type")),
@@ -162,10 +297,10 @@ class GraphAgent:
                 relationships=relationships,
             )
 
-        for action in self._clean_string_list(update.get("actions")):
+        for action, evidence in self._clean_text_entries(update.get("actions"), default_evidence, items, "text"):
             self.writer.append_action(action, evidence)
 
-        for query in self._clean_string_list(update.get("research_queries")):
+        for query, evidence in self._clean_text_entries(update.get("research_queries"), default_evidence, items, "query"):
             self.writer.write_research_request(query, evidence)
 
     def _apply_manual_merge_note(self, text: str, evidence: Evidence) -> bool:
@@ -226,6 +361,23 @@ class GraphAgent:
             "evidence_ref": evidence.ref,
             "text": text,
         }
+        return self._run_graph_agent(user_payload, source)
+
+    def _extract_graph_update_batch(self, source: str, items: list[tuple[str, Evidence]]) -> Dict[str, Any]:
+        user_payload = {
+            "source": source,
+            "items": [
+                {
+                    "index": index,
+                    "evidence_ref": evidence.ref,
+                    "text": text,
+                }
+                for index, (text, evidence) in enumerate(items)
+            ],
+        }
+        return self._run_graph_agent(user_payload, source)
+
+    def _run_graph_agent(self, user_payload: Dict[str, Any], source: str) -> Dict[str, Any]:
         result = asyncio.run(
             self.runner.run(
                 self.agent,
@@ -251,6 +403,56 @@ class GraphAgent:
         if not isinstance(parsed, dict):
             return {"entities": [], "actions": [], "research_queries": []}
         return parsed
+
+    def _evidence_for_update_item(
+        self,
+        value: Dict[str, Any],
+        default_evidence: Evidence,
+        items: list[tuple[str, Evidence]],
+    ) -> Evidence:
+        index = self._evidence_index(value)
+        if index is None or index < 0 or index >= len(items):
+            return default_evidence
+        return items[index][1]
+
+    def _text_for_update_item(
+        self,
+        value: Dict[str, Any],
+        default_text: str,
+        items: list[tuple[str, Evidence]],
+    ) -> str:
+        index = self._evidence_index(value)
+        if index is None or index < 0 or index >= len(items):
+            return default_text
+        return items[index][0]
+
+    def _evidence_index(self, value: Dict[str, Any]) -> Optional[int]:
+        raw = value.get("evidence_index")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _clean_text_entries(
+        self,
+        value: Any,
+        default_evidence: Evidence,
+        items: list[tuple[str, Evidence]],
+        key: str,
+    ) -> list[tuple[str, Evidence]]:
+        if not isinstance(value, Iterable) or isinstance(value, (str, bytes)):
+            return []
+        results = []
+        for item in value:
+            if isinstance(item, dict):
+                text = str(item.get(key) or item.get("text") or item.get("query") or "").strip()
+                evidence = self._evidence_for_update_item(item, default_evidence, items)
+            else:
+                text = str(item).strip()
+                evidence = default_evidence
+            if text:
+                results.append((text, evidence))
+        return results
 
     def _clean_type(self, value: Any) -> str:
         allowed = {
@@ -331,12 +533,17 @@ class GraphWorker:
     def __init__(self, agent: GraphAgent) -> None:
         self.agent = agent
         self.writer = agent.writer
-        self._queue: "queue.Queue[Optional[tuple[str, str, Evidence]]]" = queue.Queue()
+        self.log = GraphQueueLog(agent.writer.graph_queue_path)
+        self._queue: "queue.Queue[Optional[GraphTask]]" = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="uttergraph-graph-worker", daemon=True)
         self._started = False
+        self._started_at = 0.0
 
     def start(self) -> None:
         self._started = True
+        self._started_at = time.monotonic()
+        for task in self.log.pending_tasks():
+            self._queue.put(task)
         self._thread.start()
 
     def stop(self, timeout: float = 300.0) -> bool:
@@ -362,11 +569,21 @@ class GraphWorker:
 
     def process_transcript_turn(self, text: str, evidence: Evidence) -> None:
         show_action_busy("Queued markdown update...")
-        self._queue.put(("meeting", text, evidence))
+        self._enqueue("meeting", text, evidence)
 
     def process_manual_note(self, text: str, evidence: Evidence) -> None:
         show_action_busy("Queued manual-note markdown update...")
-        self._queue.put(("manual", text, evidence))
+        self._enqueue("manual", text, evidence)
+
+    def _enqueue(self, source: str, text: str, evidence: Evidence) -> None:
+        task = GraphTask(
+            task_id=source + ":" + evidence.block_id,
+            source=source,
+            text=text,
+            evidence=evidence,
+        )
+        if self.log.enqueue(task):
+            self._queue.put(task)
 
     def _run(self) -> None:
         while True:
@@ -374,28 +591,122 @@ class GraphWorker:
             if item is None:
                 self._queue.task_done()
                 break
-            source, text, evidence = item
+            if item.source == "meeting":
+                stop_after_batch = self._process_meeting_batch(item)
+                if stop_after_batch:
+                    break
+                continue
+            self._process_task(item)
+            self._queue.task_done()
+
+    def _process_meeting_batch(self, first: GraphTask) -> bool:
+        batch = [first]
+        stop_after_batch = False
+        deadline = time.monotonic() + self._batch_wait_seconds()
+        while len(batch) < self._batch_max_items():
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
             try:
-                if source == "meeting":
-                    show_action_busy(self.agent.model + " editing markdown from transcript...")
-                else:
-                    show_action_busy(self.agent.model + " editing markdown from manual note...")
-                if source == "meeting":
-                    self.agent.process_transcript_turn(text, evidence)
-                else:
-                    self.agent.process_manual_note(text, evidence)
-            except Exception as exc:
+                item = self._queue.get(timeout=timeout)
+            except queue.Empty:
+                break
+            if item is None:
+                self._queue.task_done()
+                stop_after_batch = True
+                break
+            if item.source == "meeting":
+                batch.append(item)
+                continue
+            self._process_task(item)
+            self._queue.task_done()
+
+        try:
+            show_action_busy(self.agent.model + " editing markdown from transcript batch...")
+            self.agent.process_transcript_batch([(task.text, task.evidence) for task in batch])
+            self.log.mark_done(task.task_id for task in batch)
+        except Exception as exc:
+            for task in batch:
                 self.writer.append_event(
                     {
                         "type": "graph_worker.error",
-                        "source": source,
-                        "evidence": evidence.ref,
+                        "source": task.source,
+                        "evidence": task.evidence.ref,
+                        "task_id": task.task_id,
                         "error": str(exc),
                     }
                 )
-            finally:
-                if self._queue.empty():
-                    show_action_busy(None)
-                else:
-                    show_action_busy("Graph updates queued...")
+        finally:
+            for _ in batch:
                 self._queue.task_done()
+            if self._queue.empty():
+                show_action_busy(None)
+            else:
+                show_action_busy("Graph updates queued...")
+        return stop_after_batch
+
+    def _process_task(self, task: GraphTask) -> None:
+        source = task.source
+        text = task.text
+        evidence = task.evidence
+        try:
+            if source == "meeting":
+                show_action_busy(self.agent.model + " editing markdown from transcript...")
+            else:
+                show_action_busy(self.agent.model + " editing markdown from manual note...")
+            if source == "meeting":
+                self.agent.process_transcript_turn(text, evidence)
+            else:
+                self.agent.process_manual_note(text, evidence)
+            self.log.mark_done([task.task_id])
+        except Exception as exc:
+            self.writer.append_event(
+                {
+                    "type": "graph_worker.error",
+                    "source": source,
+                    "evidence": evidence.ref,
+                    "task_id": task.task_id,
+                    "error": str(exc),
+                }
+            )
+        finally:
+            if self._queue.empty():
+                show_action_busy(None)
+            else:
+                show_action_busy("Graph updates queued...")
+
+    def _batch_wait_seconds(self) -> float:
+        elapsed = max(0.0, time.monotonic() - self._started_at)
+        if elapsed < 5 * 60:
+            return 2.0
+        if elapsed < 20 * 60:
+            return 8.0
+        return 20.0
+
+    def _batch_max_items(self) -> int:
+        elapsed = max(0.0, time.monotonic() - self._started_at)
+        if elapsed < 5 * 60:
+            return 4
+        if elapsed < 20 * 60:
+            return 8
+        return 16
+
+
+def _evidence_to_dict(evidence: Evidence) -> Dict[str, str]:
+    return {
+        "source": evidence.source,
+        "block_id": evidence.block_id,
+        "ref": evidence.ref,
+        "summary": evidence.summary,
+    }
+
+
+def _evidence_from_dict(value: Any) -> Evidence:
+    if not isinstance(value, dict):
+        return Evidence(source="meeting", block_id="", ref="", summary="")
+    return Evidence(
+        source=str(value.get("source") or "meeting"),
+        block_id=str(value.get("block_id") or ""),
+        ref=str(value.get("ref") or ""),
+        summary=str(value.get("summary") or ""),
+    )

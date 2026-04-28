@@ -27,6 +27,23 @@ def test_audio_queue_pending_chunks(tmp_path) -> None:
     assert log.pending_chunks() == []
 
 
+def test_audio_queue_skips_malformed_jsonl_lines(tmp_path) -> None:
+    queue_path = tmp_path / "audio-queue.jsonl"
+    chunk_path = tmp_path / "chunk-00000001.wav"
+    chunk_path.write_bytes(b"1234")
+    queue_path.write_text(
+        "{not json}\n"
+        + '{"type": "queued", "chunk_id": "chunk-00000001", "path": "'
+        + str(chunk_path)
+        + '", "queued_at": "now", "duration_ms": 1, "bytes": 4}\n',
+        encoding="utf-8",
+    )
+
+    log = AudioQueueLog(queue_path)
+
+    assert [item.chunk_id for item in log.pending_chunks()] == ["chunk-00000001"]
+
+
 def test_audio_recorder_resume_uses_new_files(tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
     (writer.audio_dir / "raw-audio.wav").write_bytes(b"existing")

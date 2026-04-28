@@ -38,6 +38,19 @@ class FakeClient:
         self.audio = FakeAudio(response)
 
 
+class FailingAfterSegment:
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        yield {
+            "type": "transcript.text.segment",
+            "id": "seg_0",
+            "speaker": "A",
+            "start": 0.0,
+            "end": 1.0,
+            "text": "Partial text before failure.",
+        }
+        raise RuntimeError("stream failed")
+
+
 def make_chunk(writer: MeetingWriter, log: AudioQueueLog, chunk_id: str = "chunk-00000001") -> QueuedAudioChunk:
     path = writer.chunks_dir / (chunk_id + ".wav")
     write_wav(path, b"\0\0" * 2400, 24000)
@@ -136,6 +149,86 @@ def test_dictation_error_leaves_chunk_pending_for_resume(monkeypatch, tmp_path) 
     assert [item.chunk_id for item in log.pending_chunks()] == [chunk.chunk_id]
     events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
     assert any(event["type"] == "dictation.error" for event in events)
+
+
+def test_replayed_partial_chunk_does_not_duplicate_written_segment(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Replay Test", "")
+    log = AudioQueueLog(writer.audio_queue_path)
+    chunk = make_chunk(writer, log)
+    monkeypatch.setattr("uttergraph.dictation.time.sleep", lambda seconds: None)
+    first = DictationTranscriber(
+        incoming_chunks=queue.Queue(),
+        queue_log=log,
+        writer=writer,
+        graph=FakeGraph(),
+        config=DictationConfig(api_key="", stream=True),
+        client=FakeClient(FailingAfterSegment()),
+    )
+
+    first._process_chunk(chunk)
+
+    assert [item.chunk_id for item in log.pending_chunks()] == [chunk.chunk_id]
+    retry_graph = FakeGraph()
+    retry = DictationTranscriber(
+        incoming_chunks=queue.Queue(),
+        queue_log=log,
+        writer=writer,
+        graph=retry_graph,
+        config=DictationConfig(api_key="", stream=True),
+        client=FakeClient(
+            [
+                {
+                    "type": "transcript.text.segment",
+                    "id": "seg_0",
+                    "speaker": "A",
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "Partial text before failure.",
+                }
+            ]
+        ),
+    )
+
+    retry._process_chunk(chunk)
+
+    transcript = writer.transcript_path.read_text(encoding="utf-8")
+    assert transcript.count("Partial text before failure.") == 1
+    assert retry_graph.turns == []
+    assert log.pending_chunks() == []
+
+
+def test_replayed_done_text_does_not_duplicate_prior_segment(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Replay Done Test", "")
+    log = AudioQueueLog(writer.audio_queue_path)
+    chunk = make_chunk(writer, log)
+    monkeypatch.setattr("uttergraph.dictation.time.sleep", lambda seconds: None)
+    first = DictationTranscriber(
+        incoming_chunks=queue.Queue(),
+        queue_log=log,
+        writer=writer,
+        graph=FakeGraph(),
+        config=DictationConfig(api_key="", stream=True),
+        client=FakeClient(FailingAfterSegment()),
+    )
+
+    first._process_chunk(chunk)
+
+    retry_graph = FakeGraph()
+    retry = DictationTranscriber(
+        incoming_chunks=queue.Queue(),
+        queue_log=log,
+        writer=writer,
+        graph=retry_graph,
+        config=DictationConfig(api_key="", stream=True),
+        client=FakeClient([{"type": "transcript.text.done", "text": "Partial text before failure."}]),
+    )
+
+    retry._process_chunk(chunk)
+
+    transcript = writer.transcript_path.read_text(encoding="utf-8")
+    assert transcript.count("Partial text before failure.") == 1
+    assert retry_graph.turns == []
+    assert log.pending_chunks() == []
 
 
 def test_incoming_chunk_is_skipped_after_pending_log_already_transcribed(tmp_path) -> None:

@@ -205,11 +205,14 @@ def start(args: argparse.Namespace) -> int:
             timeout=120.0 if drain_dictation else 1.0,
             drain=drain_dictation,
         )
-        if not dictation_finished:
+        pending_audio = recorder.queue_log.pending_chunks()
+        if not dictation_finished or pending_audio:
             say("Dictation still has pending audio; it will retry when you resume.")
+        can_finish = stop_reason == "stopped" and dictation_finished and not pending_audio
         say("Finishing queued graph updates...")
-        graph_finished = graph.stop(timeout=300.0 if stop_reason == "stopped" else 3.0)
-        if graph_finished and stop_reason == "stopped":
+        graph_finished = graph.stop(timeout=300.0 if can_finish else 3.0)
+        can_finish = can_finish and graph_finished
+        if can_finish:
             say("Writing meeting summary...")
             try:
                 show_action_busy("Writing meeting summary...")
@@ -221,13 +224,20 @@ def start(args: argparse.Namespace) -> int:
                 show_action_busy(None)
         else:
             if stop_reason == "stopped":
-                say("Skipped summary because graph updates are still running.")
-                writer.append_event({"type": "summary.skipped_graph_pending"})
+                say("Meeting has pending transcription or graph work; saved as paused for resume.")
+                writer.append_event(
+                    {
+                        "type": "meeting.stop_deferred",
+                        "pending_audio_chunks": len(pending_audio),
+                        "dictation_finished": dictation_finished,
+                        "graph_finished": graph_finished,
+                    }
+                )
             summary = None
         if summary:
             ui.show_summary(summary)
             say("Summary written to summary.md.")
-        if stop_reason == "stopped":
+        if can_finish:
             writer.finish()
             ui.set_status("stopped")
         else:

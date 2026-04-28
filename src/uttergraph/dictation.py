@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ class DictationTranscriber:
         self._finish_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._in_flight: Set[str] = set()
+        self._written_item_ids = writer.transcript_item_ids()
         self._last_status = ""
 
     def start(self) -> None:
@@ -159,7 +161,14 @@ class DictationTranscriber:
                         text = str(payload.get("text") or "").strip()
                         if text:
                             speaker = _speaker_label(payload.get("speaker"))
-                            self._write_segment(text=text, speaker=speaker, chunk=chunk, payload=payload)
+                            item_id = _segment_item_id(chunk, payload, len(segments))
+                            self._write_segment(
+                                text=text,
+                                speaker=speaker,
+                                chunk=chunk,
+                                payload=payload,
+                                item_id=item_id,
+                            )
                             segments.append(text)
                     elif event_type == "transcript.text.done":
                         done_text = str(payload.get("text") or "").strip()
@@ -182,12 +191,14 @@ class DictationTranscriber:
                     if not text:
                         continue
                     speaker = _speaker_label(segment.get("speaker"))
-                    self._write_segment(text=text, speaker=speaker, chunk=chunk, payload=segment)
+                    item_id = _segment_item_id(chunk, segment, len(segments))
+                    self._write_segment(text=text, speaker=speaker, chunk=chunk, payload=segment, item_id=item_id)
                     segments.append(text)
                 done_text = str(payload.get("text") or "").strip()
 
-        if not segments and done_text:
-            self._write_segment(text=done_text, speaker="Unknown speaker", chunk=chunk, payload={})
+        if not segments and done_text and not self._chunk_has_written_segment(chunk.chunk_id):
+            item_id = chunk.chunk_id + ":done"
+            self._write_segment(text=done_text, speaker="Unknown speaker", chunk=chunk, payload={}, item_id=item_id)
             segments.append(done_text)
         return segments
 
@@ -198,13 +209,24 @@ class DictationTranscriber:
         speaker: str,
         chunk: QueuedAudioChunk,
         payload: dict[str, Any],
+        item_id: str,
     ) -> None:
+        if item_id in self._written_item_ids:
+            self.writer.append_event(
+                {
+                    "type": "dictation.segment_duplicate_skipped",
+                    "chunk_id": chunk.chunk_id,
+                    "item_id": item_id,
+                }
+            )
+            return
         self._show_transcript(speaker + ": " + text)
-        evidence = self.writer.write_transcript_turn(text, speaker=speaker, item_id=chunk.chunk_id)
+        evidence = self.writer.write_transcript_turn(text, speaker=speaker, item_id=item_id)
         self.writer.append_event(
             {
                 "type": "dictation.segment",
                 "chunk_id": chunk.chunk_id,
+                "item_id": item_id,
                 "speaker": speaker,
                 "start": payload.get("start"),
                 "end": payload.get("end"),
@@ -212,6 +234,7 @@ class DictationTranscriber:
                 "evidence": evidence.ref,
             }
         )
+        self._written_item_ids.add(item_id)
         self.graph.process_transcript_turn(text, evidence)
 
     def _status(self, status: str, detail: str = "") -> None:
@@ -242,6 +265,10 @@ class DictationTranscriber:
     def _is_pending(self, chunk_id: str) -> bool:
         return any(chunk.chunk_id == chunk_id for chunk in self.queue_log.pending_chunks())
 
+    def _chunk_has_written_segment(self, chunk_id: str) -> bool:
+        prefix = chunk_id + ":"
+        return any(item_id.startswith(prefix) for item_id in self._written_item_ids)
+
 
 def _event_to_dict(event: Any) -> dict[str, Any]:
     if hasattr(event, "model_dump"):
@@ -266,3 +293,12 @@ def _speaker_label(value: Any) -> str:
     if lowered.startswith("speaker"):
         return clean
     return "Speaker " + clean
+
+
+def _segment_item_id(chunk: QueuedAudioChunk, payload: dict[str, Any], index: int) -> str:
+    raw_id = str(payload.get("id") or payload.get("segment_id") or "").strip()
+    if raw_id:
+        suffix = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_id).strip("-")
+    else:
+        suffix = str(index).zfill(4)
+    return chunk.chunk_id + ":" + (suffix or str(index).zfill(4))

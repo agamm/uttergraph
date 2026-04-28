@@ -192,6 +192,9 @@ class AudioQueueLog:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.Lock()
+        self._loaded = False
+        self._queued: Dict[str, Dict[str, Any]] = {}
+        self._transcribed: set[str] = set()
 
     def append(self, event: Dict[str, Any]) -> None:
         payload = dict(event)
@@ -201,47 +204,39 @@ class AudioQueueLog:
                 handle.write(json.dumps(payload, sort_keys=True) + "\n")
 
     def mark_queued(self, chunk: QueuedAudioChunk, source_sample_rate: int) -> None:
-        self.append(
-            {
-                "type": "queued",
-                "chunk_id": chunk.chunk_id,
-                "path": str(chunk.path),
-                "queued_at": chunk.queued_at,
-                "duration_ms": chunk.duration_ms,
-                "bytes": chunk.bytes_count,
-                "source_sample_rate": source_sample_rate,
-                "format": "wav/pcm16-mono",
-            }
-        )
+        event = {
+            "type": "queued",
+            "chunk_id": chunk.chunk_id,
+            "path": str(chunk.path),
+            "queued_at": chunk.queued_at,
+            "duration_ms": chunk.duration_ms,
+            "bytes": chunk.bytes_count,
+            "source_sample_rate": source_sample_rate,
+            "format": "wav/pcm16-mono",
+        }
+        with self._lock:
+            self._ensure_loaded_locked()
+            self._queued[chunk.chunk_id] = event
+        self.append(event)
 
     def mark_sent(self, chunk_id: str) -> None:
         self.append({"type": "sent", "chunk_id": chunk_id})
 
     def mark_transcribed(self, chunk_ids: List[str], item_id: str) -> None:
         for chunk_id in chunk_ids:
+            with self._lock:
+                self._ensure_loaded_locked()
+                self._transcribed.add(chunk_id)
             self.append({"type": "transcribed", "chunk_id": chunk_id, "item_id": item_id})
 
     def mark_error(self, chunk_id: str, error: str) -> None:
         self.append({"type": "send_error", "chunk_id": chunk_id, "error": error})
 
     def pending_chunks(self) -> List[QueuedAudioChunk]:
-        queued: Dict[str, Dict[str, Any]] = {}
-        transcribed = set()
-        if not self.path.exists():
-            return []
         with self._lock:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
-        for line in lines:
-            if not line.strip():
-                continue
-            event = json.loads(line)
-            chunk_id = event.get("chunk_id")
-            if not chunk_id:
-                continue
-            if event.get("type") == "queued":
-                queued[chunk_id] = event
-            elif event.get("type") == "transcribed":
-                transcribed.add(chunk_id)
+            self._ensure_loaded_locked()
+            queued = dict(self._queued)
+            transcribed = set(self._transcribed)
         pending = []
         for chunk_id, event in queued.items():
             if chunk_id in transcribed:
@@ -260,6 +255,28 @@ class AudioQueueLog:
             )
         pending.sort(key=lambda item: item.chunk_id)
         return pending
+
+    def _ensure_loaded_locked(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        if not self.path.exists():
+            return
+        lines = self.path.read_text(encoding="utf-8").splitlines()
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            chunk_id = event.get("chunk_id")
+            if not chunk_id:
+                continue
+            if event.get("type") == "queued":
+                self._queued[str(chunk_id)] = event
+            elif event.get("type") == "transcribed":
+                self._transcribed.add(str(chunk_id))
 
 
 class AudioRecorder:

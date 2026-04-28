@@ -75,6 +75,7 @@ class MeetingWriter:
         self.events_path = self.meta_dir / "events.jsonl"
         self.state_path = self.meta_dir / "state.json"
         self.audio_queue_path = self.meta_dir / "audio-queue.jsonl"
+        self.graph_queue_path = self.meta_dir / "graph-queue.jsonl"
         self._lock = threading.RLock()
         self._state = self._load_state()
 
@@ -159,6 +160,7 @@ class MeetingWriter:
         self.summary_path.write_text("# Summary\n\n", encoding="utf-8")
         self.events_path.touch()
         self.audio_queue_path.touch()
+        self.graph_queue_path.touch()
 
     def _ensure_structure(self) -> None:
         for path in [
@@ -184,6 +186,7 @@ class MeetingWriter:
             self.summary_path.write_text("# Summary\n\n", encoding="utf-8")
         self.events_path.touch()
         self.audio_queue_path.touch()
+        self.graph_queue_path.touch()
 
     def _load_state(self) -> Dict[str, Any]:
         if not self.state_path.exists():
@@ -217,6 +220,24 @@ class MeetingWriter:
             payload.setdefault("created_at", now_iso())
             with self.events_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(payload, sort_keys=True) + "\n")
+
+    def transcript_item_ids(self) -> set[str]:
+        if not self.events_path.exists():
+            return set()
+        with self._lock:
+            lines = self.events_path.read_text(encoding="utf-8").splitlines()
+        item_ids: set[str] = set()
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            item_id = event.get("item_id")
+            if event.get("type") == "write_transcript_turn" and item_id:
+                item_ids.add(str(item_id))
+        return item_ids
 
     def record_status(self, status: str, detail: str = "") -> None:
         with self._lock:
@@ -420,7 +441,7 @@ class MeetingWriter:
                 )
                 show_action("Created entity [[" + clean_name + "]]")
 
-            graph_line = f"- {datetime.now().strftime('%H:%M:%S')} {wikilink(clean_name)} ({entity_type}). Evidence: {evidence.ref}\n"
+            graph_line = f"- {wikilink(clean_name)} ({entity_type}). Evidence: {evidence.ref}\n"
             graph_content = self.graph_path.read_text(encoding="utf-8")
             if graph_line not in graph_content:
                 with self.graph_path.open("a", encoding="utf-8") as handle:

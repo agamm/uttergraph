@@ -5,7 +5,8 @@ from dataclasses import dataclass
 
 import uttergraph.meeting as meeting_module
 from uttergraph.cli import _choose_resume_or_new
-from uttergraph.graph import GraphAgent
+from uttergraph.graph import GraphAgent, GraphQueueLog, GraphTask, GraphWorker
+from uttergraph.meeting import Evidence
 from uttergraph.meeting import MeetingWriter, safe_obsidian_name, slugify
 
 
@@ -55,6 +56,7 @@ def test_meeting_writer_creates_vault_shape(tmp_path) -> None:
     assert (writer.root / "notes.md").exists()
     assert (writer.root / "entities").is_dir()
     assert (writer.root / ".uttergraph" / "audio-queue.jsonl").exists()
+    assert (writer.root / ".uttergraph" / "graph-queue.jsonl").exists()
 
     evidence = writer.write_transcript_turn("We use HubSpot for intake.")
     writer.upsert_entity_markdown("HubSpot", "software", evidence, "Used for intake.", "meeting")
@@ -131,8 +133,53 @@ def test_graph_agent_filters_generic_entities_to_open_ended(tmp_path) -> None:
     assert not (writer.entities_dir / "Project.md").exists()
     assert not (writer.entities_dir / "Leetcode 2027.md").exists()
     assert (writer.entities_dir / "Leetcode 2027 project.md").exists()
+    entity = (writer.entities_dir / "Leetcode 2027 project.md").read_text(encoding="utf-8")
+    assert "[[Project]]" not in entity
     open_ended = writer.open_ended_path.read_text(encoding="utf-8")
     assert "unnamed situation" in open_ended
+
+
+class BatchRunner:
+    def __init__(self) -> None:
+        self.calls = []
+
+    async def run(self, agent, prompt):  # type: ignore[no-untyped-def]
+        self.calls.append(json.loads(prompt))
+        return FakeAgentResult(json.dumps({"entities": [], "actions": [], "research_queries": []}))
+
+
+def test_graph_worker_batches_transcript_turns_and_marks_queue_done(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Batch Test", "")
+    runner = BatchRunner()
+    agent = GraphAgent(writer, api_key="", agent=object(), runner=runner)
+    worker = GraphWorker(agent)
+    monkeypatch.setattr(worker, "_batch_wait_seconds", lambda: 0.05)
+    monkeypatch.setattr(worker, "_batch_max_items", lambda: 10)
+    worker.start()
+
+    first = writer.write_transcript_turn("First topic.")
+    second = writer.write_transcript_turn("Second topic.")
+    worker.process_transcript_turn("First topic.", first)
+    worker.process_transcript_turn("Second topic.", second)
+
+    assert worker.stop(timeout=2.0) is True
+    assert len(runner.calls) == 1
+    assert len(runner.calls[0]["items"]) == 2
+    assert worker.log.pending_tasks() == []
+
+
+def test_graph_queue_skips_malformed_jsonl_lines(tmp_path) -> None:
+    queue_path = tmp_path / "graph-queue.jsonl"
+    evidence = Evidence(source="meeting", block_id="seg-000001", ref="[[transcript#^seg-000001]]", summary="hello")
+    task = GraphTask(task_id="meeting:seg-000001", source="meeting", text="hello", evidence=evidence)
+    queue_path.write_text("{not json}\n", encoding="utf-8")
+    log = GraphQueueLog(queue_path)
+
+    assert log.enqueue(task) is True
+
+    loaded = GraphQueueLog(queue_path)
+    pending = loaded.pending_tasks()
+    assert [item.task_id for item in pending] == ["meeting:seg-000001"]
 
 
 def test_manual_note_can_merge_entities(tmp_path) -> None:

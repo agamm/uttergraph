@@ -54,10 +54,9 @@ def show_action_busy(message: Optional[str]) -> None:
 
 
 class LiveTerminal:
-    def __init__(self, title: str, root: Path, window_lines: int = 8) -> None:
+    def __init__(self, title: str, root: Path) -> None:
         self.title = title
         self.root = root
-        self.window_lines = window_lines
         self.active = False
         self.status = "starting"
         self.partial = ""
@@ -67,7 +66,6 @@ class LiveTerminal:
         self.completed_live_text = ""
         self.actions: list[str] = []
         self.action_busy: Optional[str] = None
-        self.messages: list[str] = []
         self._lock = threading.Lock()
         self._original_termios = None
         self._console: Optional[Console] = None
@@ -112,12 +110,6 @@ class LiveTerminal:
             self.live_text = _join_transcript_text(self.completed_live_text, self.partial)
         self.render(force=True)
 
-    def partial_text(self, value: str) -> None:
-        with self._lock:
-            self.partial = value
-            self.live_text = _join_transcript_text(self.completed_live_text, self.partial)
-        self.render(force=True)
-
     def transcript(self, value: str) -> None:
         with self._lock:
             if value:
@@ -130,11 +122,8 @@ class LiveTerminal:
         self.render()
 
     def message(self, value: str) -> None:
-        with self._lock:
-            if value:
-                self.messages.append(value)
-                self.messages = self.messages[-3:]
-        self.render()
+        if value:
+            self.action(value)
 
     def action(self, value: str) -> None:
         with self._lock:

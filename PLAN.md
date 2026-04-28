@@ -62,7 +62,8 @@ First version:
 └── .uttergraph/
     ├── state.json
     ├── events.jsonl
-    └── audio-queue.jsonl
+    ├── audio-queue.jsonl
+    └── graph-queue.jsonl
 ```
 
 `transcript.md` contains speech transcript with block IDs.
@@ -79,7 +80,7 @@ First version:
 
 `audio/` contains raw local meeting audio and any chunk files needed for queue/recovery.
 
-`.uttergraph/` contains implementation state and append-only logs.
+`.uttergraph/` contains implementation state and append-only logs for audio and graph work.
 
 ## Live Pipeline
 
@@ -98,6 +99,10 @@ audio input
 The local recorder should not depend on network/API availability.
 
 The graph agent should process completed transcript turns rather than noisy partial deltas whenever possible.
+
+Graph updates should use a durable queue so Ctrl+C or API failures do not drop markdown work. Early in a meeting,
+batch only briefly for responsiveness; as the meeting gets longer, accumulate larger transcript batches to reduce
+model calls and cost.
 
 ## Offline / Failure Behavior
 
