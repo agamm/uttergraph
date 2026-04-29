@@ -14,7 +14,14 @@ from dataclasses import dataclass
 from typing import Any, Optional, Set
 
 from .audio import AudioQueueLog, QueuedAudioChunk
-from .console import get_live_ui, say, show_action_busy, show_status
+from .console import (
+    show_action_busy,
+    show_partial,
+    show_silent,
+    show_state,
+    show_status,
+    show_transcript,
+)
 from .meeting import MeetingWriter
 
 
@@ -48,6 +55,7 @@ class DictationTranscriber:
         self.graph = graph
         self.config = config
         self.client = client
+        self._silence_threshold = _resolve_silence_threshold(config.silence_rms_threshold)
         self._stop_event = threading.Event()
         self._finish_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -81,7 +89,7 @@ class DictationTranscriber:
         return True
 
     def _run(self) -> None:
-        self._status("online, recording and dictating", "dictation worker started")
+        self._status("recording", "dictation worker started")
         while not self._stop_event.is_set():
             chunk = self._next_chunk()
             if chunk is None:
@@ -104,28 +112,14 @@ class DictationTranscriber:
         return chunk
 
     def _process_chunk(self, chunk: QueuedAudioChunk) -> None:
-        if chunk.chunk_id in self._in_flight:
-            return
-        if not self._is_pending(chunk.chunk_id):
+        if chunk.chunk_id in self._in_flight or not self._is_pending(chunk.chunk_id):
             return
         self._in_flight.add(chunk.chunk_id)
         started_at = time.monotonic()
         try:
             silence_rms = _wav_pcm16_rms(chunk.path)
-            threshold = _silence_rms_threshold(self.config.silence_rms_threshold)
-            if silence_rms is not None and silence_rms < threshold:
-                self.queue_log.mark_transcribed([chunk.chunk_id], item_id="silence:" + chunk.chunk_id)
-                self.writer.append_event(
-                    {
-                        "type": "dictation.chunk_skipped_local_silence",
-                        "chunk_id": chunk.chunk_id,
-                        "duration_ms": chunk.duration_ms,
-                        "rms": round(silence_rms, 2),
-                        "threshold": threshold,
-                    }
-                )
-                self._show_silent()
-                show_status("Skipped silent audio locally")
+            if silence_rms is not None and silence_rms < self._silence_threshold:
+                self._mark_locally_silent(chunk, silence_rms)
                 return
 
             self.queue_log.mark_sent(chunk.chunk_id)
@@ -150,20 +144,34 @@ class DictationTranscriber:
                 }
             )
             if segments:
-                show_status("Transcribed " + str(len(segments)) + " speaker segment(s)")
+                show_status(f"Transcribed {len(segments)} speaker segment(s)")
             else:
-                self._show_silent()
+                show_silent()
                 show_status("Skipped silent audio chunk")
         except Exception as exc:
             self.queue_log.mark_error(chunk.chunk_id, str(exc))
             self.writer.append_event({"type": "dictation.error", "chunk_id": chunk.chunk_id, "error": str(exc)})
-            self._status("offline, recording... dictation behind", str(exc))
+            self._status("offline · dictation behind", str(exc))
             if self._finish_event.is_set():
                 self._stop_event.set()
             time.sleep(2.0)
         finally:
             self._in_flight.discard(chunk.chunk_id)
             show_action_busy(None)
+
+    def _mark_locally_silent(self, chunk: QueuedAudioChunk, silence_rms: float) -> None:
+        self.queue_log.mark_transcribed([chunk.chunk_id], item_id="silence:" + chunk.chunk_id)
+        self.writer.append_event(
+            {
+                "type": "dictation.chunk_skipped_local_silence",
+                "chunk_id": chunk.chunk_id,
+                "duration_ms": chunk.duration_ms,
+                "rms": round(silence_rms, 2),
+                "threshold": self._silence_threshold,
+            }
+        )
+        show_silent()
+        show_status("Skipped silent audio locally")
 
     def _transcribe_chunk(self, chunk: QueuedAudioChunk) -> list[str]:
         assert self.client is not None
@@ -187,20 +195,14 @@ class DictationTranscriber:
                         if text:
                             speaker = _speaker_label(payload.get("speaker"))
                             item_id = _segment_item_id(chunk, payload, len(segments))
-                            self._write_segment(
-                                text=text,
-                                speaker=speaker,
-                                chunk=chunk,
-                                payload=payload,
-                                item_id=item_id,
-                            )
+                            self._write_segment(text=text, speaker=speaker, chunk=chunk, payload=payload, item_id=item_id)
                             segments.append(text)
                     elif event_type == "transcript.text.done":
                         done_text = str(payload.get("text") or "").strip()
                     elif event_type == "transcript.text.delta":
                         delta = str(payload.get("delta") or "").strip()
                         if delta:
-                            self._show_delta(delta)
+                            show_partial(delta)
                     else:
                         self.writer.append_event(
                             {
@@ -245,7 +247,7 @@ class DictationTranscriber:
                 }
             )
             return
-        self._show_transcript(speaker + ": " + text)
+        show_transcript(speaker + ": " + text)
         evidence = self.writer.write_transcript_turn(text, speaker=speaker, item_id=item_id)
         self.writer.append_event(
             {
@@ -266,31 +268,8 @@ class DictationTranscriber:
         if status == self._last_status:
             return
         self._last_status = status
-        ui = get_live_ui()
-        if ui is not None and ui.active:
-            ui.set_status(status)
-        else:
-            say("status: " + status)
+        show_state(status)
         self.writer.record_status(status, detail)
-
-    def _show_delta(self, text: str) -> None:
-        ui = get_live_ui()
-        if ui is not None and ui.active:
-            ui.partial_delta(text)
-        else:
-            say("partial: " + text)
-
-    def _show_transcript(self, text: str) -> None:
-        ui = get_live_ui()
-        if ui is not None and ui.active:
-            ui.transcript(text)
-        else:
-            say("transcript: " + text)
-
-    def _show_silent(self) -> None:
-        ui = get_live_ui()
-        if ui is not None and ui.active:
-            ui.silent()
 
     def _is_pending(self, chunk_id: str) -> bool:
         return any(chunk.chunk_id == chunk_id for chunk in self.queue_log.pending_chunks())
@@ -319,22 +298,20 @@ def _speaker_label(value: Any) -> str:
     clean = str(value or "").strip()
     if not clean:
         return "Unknown speaker"
-    lowered = clean.lower()
-    if lowered.startswith("speaker"):
+    if clean.lower().startswith("speaker"):
         return clean
     return "Speaker " + clean
 
 
 def _segment_item_id(chunk: QueuedAudioChunk, payload: dict[str, Any], index: int) -> str:
     raw_id = str(payload.get("id") or payload.get("segment_id") or "").strip()
-    if raw_id:
-        suffix = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_id).strip("-")
-    else:
+    suffix = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_id).strip("-") if raw_id else ""
+    if not suffix:
         suffix = str(index).zfill(4)
-    return chunk.chunk_id + ":" + (suffix or str(index).zfill(4))
+    return chunk.chunk_id + ":" + suffix
 
 
-def _silence_rms_threshold(default: float) -> float:
+def _resolve_silence_threshold(default: float) -> float:
     raw_value = os.environ.get("UTTERGRAPH_SILENCE_RMS_THRESHOLD")
     if raw_value is None:
         return default

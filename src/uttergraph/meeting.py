@@ -158,27 +158,7 @@ class MeetingWriter:
         context_block = ""
         if self.context:
             context_block = "\n## Background Context\n\n" + self.context.strip() + "\n"
-
-        self.transcript_path.write_text(
-            "# Transcript\n"
-            + context_block
-            + "\n",
-            encoding="utf-8",
-        )
-        self.notes_path.write_text("# Manual Notes\n\n", encoding="utf-8")
-        self.graph_path.write_text("# Meeting Graph\n\n", encoding="utf-8")
-        self.actions_path.write_text("# Actions\n\n", encoding="utf-8")
-        self.open_ended_path.write_text("# Open Ended\n\n", encoding="utf-8")
-        self.summary_path.write_text("# Summary\n\n", encoding="utf-8")
-        self.events_path.touch()
-        self.audio_queue_path.touch()
-        self.graph_queue_path.touch()
-        if not self.graph_memory_path.exists():
-            self.graph_memory_path.write_text(
-                json.dumps(_empty_graph_memory(), indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        self._ensure_obsidian_graph_defaults()
+        self.transcript_path.write_text("# Transcript\n" + context_block + "\n", encoding="utf-8")
 
     def _ensure_structure(self) -> None:
         for path in [
@@ -190,18 +170,16 @@ class MeetingWriter:
             self.meta_dir,
         ]:
             path.mkdir(parents=True, exist_ok=True)
-        if not self.transcript_path.exists():
-            self.transcript_path.write_text("# Transcript\n\n", encoding="utf-8")
-        if not self.notes_path.exists():
-            self.notes_path.write_text("# Manual Notes\n\n", encoding="utf-8")
-        if not self.graph_path.exists():
-            self.graph_path.write_text("# Meeting Graph\n\n", encoding="utf-8")
-        if not self.actions_path.exists():
-            self.actions_path.write_text("# Actions\n\n", encoding="utf-8")
-        if not self.open_ended_path.exists():
-            self.open_ended_path.write_text("# Open Ended\n\n", encoding="utf-8")
-        if not self.summary_path.exists():
-            self.summary_path.write_text("# Summary\n\n", encoding="utf-8")
+        for path, header in [
+            (self.transcript_path, "# Transcript"),
+            (self.notes_path, "# Manual Notes"),
+            (self.graph_path, "# Meeting Graph"),
+            (self.actions_path, "# Actions"),
+            (self.open_ended_path, "# Open Ended"),
+            (self.summary_path, "# Summary"),
+        ]:
+            if not path.exists():
+                path.write_text(header + "\n\n", encoding="utf-8")
         self.events_path.touch()
         self.audio_queue_path.touch()
         self.graph_queue_path.touch()
@@ -221,8 +199,7 @@ class MeetingWriter:
                 "status": "created",
                 "counters": {},
             }
-        state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        return state
+        return json.loads(self.state_path.read_text(encoding="utf-8"))
 
     def _save_state(self) -> None:
         with self._lock:

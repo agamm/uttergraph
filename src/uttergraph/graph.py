@@ -600,7 +600,8 @@ class GraphWorker:
         self.writer = agent.writer
         self.log = GraphQueueLog(agent.writer.graph_queue_path)
         self._queue: "queue.Queue[Optional[GraphTask]]" = queue.Queue()
-        self._deferred: list[Optional[GraphTask]] = []
+        self._stash: Optional[GraphTask] = None
+        self._has_stash = False
         self._thread = threading.Thread(target=self._run, name="uttergraph-graph-worker", daemon=True)
         self._started = False
         self._started_at = 0.0
@@ -621,35 +622,24 @@ class GraphWorker:
         while self._queue.unfinished_tasks and time.monotonic() < deadline:
             time.sleep(0.1)
         if self._queue.unfinished_tasks:
-            pending = self.pending_count()
-            self.writer.append_event(
-                {
-                    "type": "graph_worker.stop_timeout",
-                    "unfinished_tasks": self._queue.unfinished_tasks,
-                    "pending_tasks": pending,
-                }
-            )
-            self._publish_queue_status()
-            show_status(
-                f"Graph queue unfinished: {pending} markdown update"
-                + ("s" if pending != 1 else "")
-                + " will resume next time."
-            )
-            return False
+            return self._stop_timeout(unfinished_tasks=self._queue.unfinished_tasks)
         self._queue.put(None)
         self._thread.join(timeout=max(1.0, deadline - time.monotonic()))
         if self._thread.is_alive():
-            pending = self.pending_count()
-            self.writer.append_event({"type": "graph_worker.stop_timeout", "pending_tasks": pending})
-            self._publish_queue_status()
-            show_status(
-                f"Graph queue unfinished: {pending} markdown update"
-                + ("s" if pending != 1 else "")
-                + " will resume next time."
-            )
-            return False
+            return self._stop_timeout()
         self._publish_queue_status()
         return True
+
+    def _stop_timeout(self, *, unfinished_tasks: Optional[int] = None) -> bool:
+        pending = self.pending_count()
+        event: Dict[str, Any] = {"type": "graph_worker.stop_timeout", "pending_tasks": pending}
+        if unfinished_tasks is not None:
+            event["unfinished_tasks"] = unfinished_tasks
+        self.writer.append_event(event)
+        self._publish_queue_status()
+        unit = "update" if pending == 1 else "updates"
+        show_status(f"Graph queue unfinished: {pending} markdown {unit} will resume next time.")
+        return False
 
     def pending_count(self) -> int:
         return self.log.pending_count()
@@ -676,60 +666,54 @@ class GraphWorker:
     def _publish_queue_status(self) -> None:
         show_graph_queue_status(self.pending_count())
 
+    def _next(
+        self, *, blocking: bool = True, timeout: Optional[float] = None
+    ) -> tuple[bool, Optional[GraphTask]]:
+        if self._has_stash:
+            item = self._stash
+            self._has_stash = False
+            self._stash = None
+            return True, item
+        try:
+            if not blocking:
+                return True, self._queue.get_nowait()
+            if timeout is None:
+                return True, self._queue.get()
+            return True, self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return False, None
+
+    def _stash_item(self, item: Optional[GraphTask]) -> None:
+        self._stash = item
+        self._has_stash = True
+
     def _run(self) -> None:
         while True:
-            item = self._get_next_item()
+            _, item = self._next(blocking=True)
             if item is None:
                 self._queue.task_done()
                 break
             if item.source == "meeting":
                 self._process_meeting_batches(item)
-                continue
-            self._process_task(item)
-            self._queue.task_done()
-
-    def _get_next_item(self) -> Optional[GraphTask]:
-        if self._deferred:
-            return self._deferred.pop(0)
-        return self._queue.get()
-
-    def _try_get_next_item(self) -> tuple[bool, Optional[GraphTask]]:
-        if self._deferred:
-            return True, self._deferred.pop(0)
-        try:
-            return True, self._queue.get_nowait()
-        except queue.Empty:
-            return False, None
-
-    def _wait_for_next_item(self, timeout: float) -> tuple[bool, Optional[GraphTask]]:
-        if self._deferred:
-            return True, self._deferred.pop(0)
-        try:
-            return True, self._queue.get(timeout=timeout)
-        except queue.Empty:
-            return False, None
-
-    def _defer_item(self, item: Optional[GraphTask]) -> None:
-        self._deferred.append(item)
+            else:
+                self._process_task(item)
+                self._queue.task_done()
 
     def _collect_meeting_batch(self, first: GraphTask, *, wait: bool) -> list[GraphTask]:
         batch = [first]
-        deadline = time.monotonic() + self._batch_wait_seconds() if wait else time.monotonic()
+        deadline = time.monotonic() + (self._batch_wait_seconds() if wait else 0.0)
         while len(batch) < self._batch_max_items():
             if wait:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
                     break
-                found, item = self._wait_for_next_item(timeout)
+                found, item = self._next(blocking=True, timeout=timeout)
             else:
-                found, item = self._try_get_next_item()
+                found, item = self._next(blocking=False)
             if not found:
                 break
-            if item is None:
-                self._defer_item(item)
-                break
-            if item.source != "meeting":
-                self._defer_item(item)
+            if item is None or item.source != "meeting":
+                self._stash_item(item)
                 break
             batch.append(item)
         return batch
@@ -737,30 +721,24 @@ class GraphWorker:
     def _collect_parallel_meeting_batches(self, first: GraphTask) -> list[list[GraphTask]]:
         batches = [self._collect_meeting_batch(first, wait=True)]
         while len(batches) < self._max_parallel_extractions:
-            found, item = self._try_get_next_item()
+            found, item = self._next(blocking=False)
             if not found:
                 break
-            if item is None:
-                self._defer_item(item)
-                break
-            if item.source != "meeting":
-                self._defer_item(item)
+            if item is None or item.source != "meeting":
+                self._stash_item(item)
                 break
             batches.append(self._collect_meeting_batch(item, wait=False))
         return batches
 
     def _process_meeting_batches(self, first: GraphTask) -> None:
         batches = self._collect_parallel_meeting_batches(first)
-
         try:
             if len(batches) > 1:
                 show_action_busy(
-                    self.agent.model + " extracting "
-                    + str(len(batches))
-                    + " transcript batches in parallel..."
+                    f"{self.agent.model} extracting {len(batches)} transcript batches in parallel..."
                 )
             else:
-                show_action_busy(self.agent.model + " editing markdown from transcript batch...")
+                show_action_busy(f"{self.agent.model} editing markdown from transcript batch...")
             self._publish_queue_status()
             jobs = [(batch, self._start_extraction_job(batch)) for batch in batches]
             for batch, result_queue in jobs:
@@ -768,9 +746,8 @@ class GraphWorker:
                     ok, result = result_queue.get()
                     if not ok:
                         raise result
-                    extracted = result
-                    show_action_busy(self.agent.model + " applying markdown update...")
-                    self.agent.apply_extracted_update(extracted)
+                    show_action_busy(f"{self.agent.model} applying markdown update...")
+                    self.agent.apply_extracted_update(result)
                     self.log.mark_done(task.task_id for task in batch)
                 except Exception as exc:
                     self._append_batch_error(batch, exc)
@@ -779,10 +756,7 @@ class GraphWorker:
                         self._queue.task_done()
                     self._publish_queue_status()
         finally:
-            if self._queue.empty() and self.pending_count() == 0:
-                show_action_busy(None)
-            else:
-                show_action_busy("Graph updates queued...")
+            self._update_idle_busy_state()
 
     def _start_extraction_job(self, batch: list[GraphTask]) -> "queue.Queue[tuple[bool, Any]]":
         result_queue: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
@@ -811,36 +785,34 @@ class GraphWorker:
             )
 
     def _process_task(self, task: GraphTask) -> None:
-        source = task.source
-        text = task.text
-        evidence = task.evidence
         try:
-            if source == "meeting":
-                show_action_busy(self.agent.model + " editing markdown from transcript...")
-            else:
-                show_action_busy(self.agent.model + " editing markdown from manual note...")
+            kind = "transcript" if task.source == "meeting" else "manual note"
+            show_action_busy(f"{self.agent.model} editing markdown from {kind}...")
             self._publish_queue_status()
-            if source == "meeting":
-                self.agent.process_transcript_turn(text, evidence)
+            if task.source == "meeting":
+                self.agent.process_transcript_turn(task.text, task.evidence)
             else:
-                self.agent.process_manual_note(text, evidence)
+                self.agent.process_manual_note(task.text, task.evidence)
             self.log.mark_done([task.task_id])
         except Exception as exc:
             self.writer.append_event(
                 {
                     "type": "graph_worker.error",
-                    "source": source,
-                    "evidence": evidence.ref,
+                    "source": task.source,
+                    "evidence": task.evidence.ref,
                     "task_id": task.task_id,
                     "error": str(exc),
                 }
             )
         finally:
             self._publish_queue_status()
-            if self._queue.empty() and self.pending_count() == 0:
-                show_action_busy(None)
-            else:
-                show_action_busy("Graph updates queued...")
+            self._update_idle_busy_state()
+
+    def _update_idle_busy_state(self) -> None:
+        if self._queue.empty() and self.pending_count() == 0:
+            show_action_busy(None)
+        else:
+            show_action_busy("Graph updates queued...")
 
     def _batch_wait_seconds(self) -> float:
         elapsed = max(0.0, time.monotonic() - self._started_at)
