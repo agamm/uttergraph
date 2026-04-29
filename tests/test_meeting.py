@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import uttergraph.meeting as meeting_module
@@ -331,6 +332,51 @@ def test_graph_queue_pending_count_tracks_unfinished_tasks(tmp_path) -> None:
     log.mark_done([first.task_id])
     loaded = GraphQueueLog(queue_path)
     assert loaded.pending_count() == 1
+
+
+def test_consolidator_merges_duplicate_via_tools(tmp_path) -> None:
+    """The consolidator agent merges duplicates entirely through write/delete tool calls."""
+    writer = MeetingWriter.create(tmp_path, "Consolidate", "")
+    e = writer.write_transcript_turn("seed")
+    writer.write_entity("Hawaiian", _entity_md("Hawaiian", type_="organization", evidence_ref=e.ref))
+    writer.write_entity("Hawaiian Airlines", _entity_md("Hawaiian Airlines", type_="organization", evidence_ref=e.ref))
+    writer.write_entity("Alaska Air Group", _entity_md("Alaska Air Group", type_="organization", evidence_ref=e.ref))
+    writer.write_entity("Acquisition", _entity_md("Acquisition", type_="event", evidence_ref=e.ref))
+
+    def consolidate_via_tools(writer, data):
+        # Merge "Hawaiian" -> "Hawaiian Airlines" by writing the canonical entity
+        # with the alias, then deleting the duplicate.
+        writer.write_entity(
+            "Hawaiian Airlines",
+            _entity_md(
+                "Hawaiian Airlines",
+                type_="organization",
+                evidence_ref="auto-consolidator",
+                aliases=["Hawaiian"],
+            ),
+        )
+        writer.delete_entity("Hawaiian")
+
+    runner = FakeToolRunner(writer, consolidate_via_tools)
+    agent = GraphAgent(writer, api_key="", agent=object(), runner=runner)
+
+    applied = agent.consolidate_entities()
+    assert applied == 1
+    assert not (writer.entities_dir / "Hawaiian.md").exists()
+    assert (writer.entities_dir / "Hawaiian Airlines.md").exists()
+    graph_md = writer.graph_path.read_text(encoding="utf-8")
+    assert "[[Hawaiian]]" not in graph_md
+    assert "[[Hawaiian Airlines]]" in graph_md
+    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
+    assert any(event["type"] == "consolidator.applied" for event in events)
+
+
+def test_entity_path_traversal_is_blocked(tmp_path) -> None:
+    """Crafted entity names with path separators should not escape the entities directory."""
+    writer = MeetingWriter.create(tmp_path, "Safety", "")
+    writer.write_entity("../etc/passwd", "owned\n")
+    assert (writer.entities_dir / "etc passwd.md").exists()
+    assert not (Path("/etc") / "passwd.md").exists() or "owned" not in (Path("/etc") / "passwd.md").read_text(encoding="utf-8")
 
 
 def test_manual_note_merge_runs_through_agent_tools(tmp_path) -> None:

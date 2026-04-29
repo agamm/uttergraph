@@ -17,7 +17,7 @@ from urllib.parse import quote
 from .console import say, show_action, show_action_busy, show_status
 
 
-BAD_OBSIDIAN_CHARS = re.compile(r"[#|^:\[\]]|%%")
+BAD_OBSIDIAN_CHARS = re.compile(r"[#|^:\[\]/\\]|%%")
 EVENT_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 

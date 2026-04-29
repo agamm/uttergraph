@@ -40,7 +40,10 @@ Workflow for each batch:
       APPEND new ones; never drop content unless deduplicating exact duplicates.
    c. write_entity(name, content) with the new full content.
 3. To merge a duplicate: read both entities, write the merged content under the canonical name (with the
-   former name added to aliases), then delete_entity(former_name).
+   former name added to aliases), then delete_entity(former_name). After deleting, walk every other entity
+   that previously referenced the former name and rewrite it: read_entity, replace `[[former_name]]` (and any
+   `[[former_name|...]]` piped form) with `[[canonical_name]]`, then write_entity. Leaving stale wikilinks
+   creates dangling references.
 4. For action items, file via append_action with one complete markdown bullet per call.
 5. For research lookups the user asked for, file via file_research_request.
 6. For unstructured insights worth keeping but not tied to one entity, append_open_ended.
@@ -203,7 +206,10 @@ Your job:
 2. For each merge: read both entities, write the merged content under the CANONICAL name (the longer, more
    formal, or more widely recognized form). Move the non-canonical name into the merged file's aliases section
    and append its Evidence / Claims / Relationships bullets. Then delete_entity(non_canonical_name).
-3. After merging, also update_graph_memory canonical_entities so future extractions see the canonical/alias
+3. After deleting, walk every other entity that referenced the former name and rewrite it: read_entity,
+   replace `[[former_name]]` (and any piped `[[former_name|alt]]` form) with `[[canonical_name]]`, then
+   write_entity. Skipping this step leaves dangling wikilinks across the vault.
+4. After merging, also update_graph_memory canonical_entities so future extractions see the canonical/alias
    relationship.
 
 Be CONSERVATIVE. Only merge when you are confident:
@@ -489,8 +495,11 @@ class GraphAgent:
             "actions": actions,
             "open_ended": open_ended,
         }
-        result = asyncio.run(self.runner.run(self.summary_agent, json.dumps(payload, sort_keys=True)))
-        _report_usage(result)
+        try:
+            result = self._run_with_tools(self.summary_agent, payload, source="summary")
+        except Exception as exc:
+            self.writer.append_event({"type": "summary.error", "error": str(exc)})
+            return None
         summary = str(getattr(result, "final_output", "")).strip()
         if not summary:
             self.writer.append_event({"type": "summary.empty_response"})
