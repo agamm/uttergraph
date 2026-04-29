@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
@@ -256,6 +258,26 @@ class BatchRunner:
         return FakeAgentResult(json.dumps({"entities": [], "actions": [], "research_queries": []}))
 
 
+class ParallelBatchRunner:
+    def __init__(self) -> None:
+        self.active = 0
+        self.max_active = 0
+        self.calls = 0
+        self.lock = threading.Lock()
+
+    async def run(self, agent, prompt):  # type: ignore[no-untyped-def]
+        with self.lock:
+            self.calls += 1
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0.05)
+            return FakeAgentResult(json.dumps({"entities": [], "actions": [], "research_queries": []}))
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
 def test_graph_worker_batches_transcript_turns_and_marks_queue_done(monkeypatch, tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path, "Batch Test", "")
     runner = BatchRunner()
@@ -273,6 +295,34 @@ def test_graph_worker_batches_transcript_turns_and_marks_queue_done(monkeypatch,
     assert worker.stop(timeout=2.0) is True
     assert len(runner.calls) == 1
     assert len(runner.calls[0]["items"]) == 2
+    assert worker.log.pending_tasks() == []
+
+
+def test_graph_worker_extracts_backlog_batches_in_parallel(monkeypatch, tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path, "Parallel Batch Test", "")
+    runner = ParallelBatchRunner()
+    agent = GraphAgent(writer, api_key="", agent=object(), runner=runner)
+    worker = GraphWorker(agent)
+    worker._max_parallel_extractions = 2
+    monkeypatch.setattr(worker, "_batch_wait_seconds", lambda: 0.0)
+    monkeypatch.setattr(worker, "_batch_max_items", lambda: 1)
+
+    first_evidence = writer.write_transcript_turn("First topic.")
+    second_evidence = writer.write_transcript_turn("Second topic.")
+    first = GraphTask("meeting:seg-000001", "meeting", "First topic.", first_evidence)
+    second = GraphTask("meeting:seg-000002", "meeting", "Second topic.", second_evidence)
+    worker.log.enqueue(first)
+    worker.log.enqueue(second)
+    worker._queue.put(first)
+    worker._queue.put(second)
+
+    worker._started_at = 0.0
+    item = worker._queue.get()
+    assert item == first
+    worker._process_meeting_batches(item)
+
+    assert runner.calls == 2
+    assert runner.max_active == 2
     assert worker.log.pending_tasks() == []
 
 

@@ -113,6 +113,15 @@ class GraphTask:
     evidence: Evidence
 
 
+@dataclass(frozen=True)
+class ExtractedGraphUpdate:
+    update: Dict[str, Any]
+    source: str
+    default_text: str
+    default_evidence: Evidence
+    items: list[tuple[str, Evidence]]
+
+
 class GraphQueueLog:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -233,20 +242,40 @@ class GraphAgent:
         self._process(text, evidence, source="meeting")
 
     def process_transcript_batch(self, items: list[tuple[str, Evidence]]) -> None:
+        extracted = self.extract_transcript_batch(items)
+        if extracted is not None:
+            self.apply_extracted_update(extracted)
+
+    def extract_transcript_batch(self, items: list[tuple[str, Evidence]]) -> Optional[ExtractedGraphUpdate]:
         if not items:
-            return
+            return None
         if len(items) == 1:
             text, evidence = items[0]
-            self.process_transcript_turn(text, evidence)
-            return
+            update = self._extract_graph_update(text=text, source="meeting", evidence=evidence)
+            return ExtractedGraphUpdate(
+                update=update,
+                source="meeting",
+                default_text=text,
+                default_evidence=evidence,
+                items=items,
+            )
         update = self._extract_graph_update_batch(source="meeting", items=items)
         combined_text = "\n".join(text for text, _ in items)
-        self._apply_update(
+        return ExtractedGraphUpdate(
             update=update,
             source="meeting",
             default_text=combined_text,
             default_evidence=items[0][1],
             items=items,
+        )
+
+    def apply_extracted_update(self, extracted: ExtractedGraphUpdate) -> None:
+        self._apply_update(
+            update=extracted.update,
+            source=extracted.source,
+            default_text=extracted.default_text,
+            default_evidence=extracted.default_evidence,
+            items=extracted.items,
         )
 
     def process_manual_note(self, text: str, evidence: Evidence) -> None:
@@ -573,9 +602,11 @@ class GraphWorker:
         self.writer = agent.writer
         self.log = GraphQueueLog(agent.writer.graph_queue_path)
         self._queue: "queue.Queue[Optional[GraphTask]]" = queue.Queue()
+        self._deferred: list[Optional[GraphTask]] = []
         self._thread = threading.Thread(target=self._run, name="uttergraph-graph-worker", daemon=True)
         self._started = False
         self._started_at = 0.0
+        self._max_parallel_extractions = _graph_parallelism()
 
     def start(self) -> None:
         self._started = True
@@ -649,65 +680,137 @@ class GraphWorker:
 
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
+            item = self._get_next_item()
             if item is None:
                 self._queue.task_done()
                 break
             if item.source == "meeting":
-                stop_after_batch = self._process_meeting_batch(item)
-                if stop_after_batch:
-                    break
+                self._process_meeting_batches(item)
                 continue
             self._process_task(item)
             self._queue.task_done()
 
-    def _process_meeting_batch(self, first: GraphTask) -> bool:
+    def _get_next_item(self) -> Optional[GraphTask]:
+        if self._deferred:
+            return self._deferred.pop(0)
+        return self._queue.get()
+
+    def _try_get_next_item(self) -> tuple[bool, Optional[GraphTask]]:
+        if self._deferred:
+            return True, self._deferred.pop(0)
+        try:
+            return True, self._queue.get_nowait()
+        except queue.Empty:
+            return False, None
+
+    def _wait_for_next_item(self, timeout: float) -> tuple[bool, Optional[GraphTask]]:
+        if self._deferred:
+            return True, self._deferred.pop(0)
+        try:
+            return True, self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return False, None
+
+    def _defer_item(self, item: Optional[GraphTask]) -> None:
+        self._deferred.append(item)
+
+    def _collect_meeting_batch(self, first: GraphTask, *, wait: bool) -> list[GraphTask]:
         batch = [first]
-        stop_after_batch = False
-        deadline = time.monotonic() + self._batch_wait_seconds()
+        deadline = time.monotonic() + self._batch_wait_seconds() if wait else time.monotonic()
         while len(batch) < self._batch_max_items():
-            timeout = deadline - time.monotonic()
-            if timeout <= 0:
-                break
-            try:
-                item = self._queue.get(timeout=timeout)
-            except queue.Empty:
+            if wait:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                found, item = self._wait_for_next_item(timeout)
+            else:
+                found, item = self._try_get_next_item()
+            if not found:
                 break
             if item is None:
-                self._queue.task_done()
-                stop_after_batch = True
+                self._defer_item(item)
                 break
-            if item.source == "meeting":
-                batch.append(item)
-                continue
-            self._process_task(item)
-            self._queue.task_done()
+            if item.source != "meeting":
+                self._defer_item(item)
+                break
+            batch.append(item)
+        return batch
+
+    def _collect_parallel_meeting_batches(self, first: GraphTask) -> list[list[GraphTask]]:
+        batches = [self._collect_meeting_batch(first, wait=True)]
+        while len(batches) < self._max_parallel_extractions:
+            found, item = self._try_get_next_item()
+            if not found:
+                break
+            if item is None:
+                self._defer_item(item)
+                break
+            if item.source != "meeting":
+                self._defer_item(item)
+                break
+            batches.append(self._collect_meeting_batch(item, wait=False))
+        return batches
+
+    def _process_meeting_batches(self, first: GraphTask) -> None:
+        batches = self._collect_parallel_meeting_batches(first)
 
         try:
-            show_action_busy(self.agent.model + " editing markdown from transcript batch...")
-            self._publish_queue_status()
-            self.agent.process_transcript_batch([(task.text, task.evidence) for task in batch])
-            self.log.mark_done(task.task_id for task in batch)
-        except Exception as exc:
-            for task in batch:
-                self.writer.append_event(
-                    {
-                        "type": "graph_worker.error",
-                        "source": task.source,
-                        "evidence": task.evidence.ref,
-                        "task_id": task.task_id,
-                        "error": str(exc),
-                    }
+            if len(batches) > 1:
+                show_action_busy(
+                    self.agent.model + " extracting "
+                    + str(len(batches))
+                    + " transcript batches in parallel..."
                 )
-        finally:
-            for _ in batch:
-                self._queue.task_done()
+            else:
+                show_action_busy(self.agent.model + " editing markdown from transcript batch...")
             self._publish_queue_status()
+            jobs = [(batch, self._start_extraction_job(batch)) for batch in batches]
+            for batch, result_queue in jobs:
+                try:
+                    ok, result = result_queue.get()
+                    if not ok:
+                        raise result
+                    extracted = result
+                    show_action_busy(self.agent.model + " applying markdown update...")
+                    self.agent.apply_extracted_update(extracted)
+                    self.log.mark_done(task.task_id for task in batch)
+                except Exception as exc:
+                    self._append_batch_error(batch, exc)
+                finally:
+                    for _ in batch:
+                        self._queue.task_done()
+                    self._publish_queue_status()
+        finally:
             if self._queue.empty() and self.pending_count() == 0:
                 show_action_busy(None)
             else:
                 show_action_busy("Graph updates queued...")
-        return stop_after_batch
+
+    def _start_extraction_job(self, batch: list[GraphTask]) -> "queue.Queue[tuple[bool, Any]]":
+        result_queue: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
+
+        def run() -> None:
+            try:
+                items = [(task.text, task.evidence) for task in batch]
+                result_queue.put((True, self.agent.extract_transcript_batch(items)))
+            except Exception as exc:
+                result_queue.put((False, exc))
+
+        thread = threading.Thread(target=run, name="uttergraph-graph-extract", daemon=True)
+        thread.start()
+        return result_queue
+
+    def _append_batch_error(self, batch: list[GraphTask], exc: Exception) -> None:
+        for task in batch:
+            self.writer.append_event(
+                {
+                    "type": "graph_worker.error",
+                    "source": task.source,
+                    "evidence": task.evidence.ref,
+                    "task_id": task.task_id,
+                    "error": str(exc),
+                }
+            )
 
     def _process_task(self, task: GraphTask) -> None:
         source = task.source
@@ -776,3 +879,12 @@ def _evidence_from_dict(value: Any) -> Evidence:
         ref=str(value.get("ref") or ""),
         summary=str(value.get("summary") or ""),
     )
+
+
+def _graph_parallelism() -> int:
+    raw_value = os.environ.get("UTTERGRAPH_GRAPH_PARALLELISM", "2")
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, min(4, value))
