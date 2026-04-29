@@ -111,6 +111,10 @@ def start(args: argparse.Namespace) -> int:
 
         device = choose_input_device(args.input_device, prompt=setup.ask, selector=setup.select)
         setup.message("Using audio input: " + device.name, title="Audio Input")
+    except KeyboardInterrupt:
+        setup.stop()
+        say("Cancelled.")
+        return 130
     except BaseException:
         setup.stop()
         raise

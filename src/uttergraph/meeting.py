@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -651,15 +652,17 @@ class MeetingWriter:
         vault_uri = _obsidian_vault_file_uri(self.root.name, self.graph_path.name)
         show_action_busy("Opening Obsidian vault...")
         app_code, app_error = _run_open_command(["open", "-a", "Obsidian", str(self.root)])
-        uri_code, uri_error = _run_open_command(["open", path_uri])
-        used_uri_command = "open obsidian://open?path=<graph.md>"
-        vault_uri_code = 0
-        vault_uri_error = ""
+        if app_code == 0:
+            time.sleep(0.25)
+        uri_code, uri_error = _run_open_command(["open", vault_uri])
+        used_uri_command = "open obsidian://open?vault=<meeting>&file=graph.md"
+        path_uri_code = 0
+        path_uri_error = ""
         if uri_code != 0:
-            vault_uri_code, vault_uri_error = _run_open_command(["open", vault_uri])
-            if vault_uri_code == 0:
+            path_uri_code, path_uri_error = _run_open_command(["open", path_uri])
+            if path_uri_code == 0:
                 uri_code = 0
-                used_uri_command = "open obsidian://open?vault=<meeting>&file=graph.md"
+                used_uri_command = "open obsidian://open?path=<graph.md>"
         show_action_busy(None)
         if uri_code != 0:
             if app_code == 0:
@@ -676,8 +679,8 @@ class MeetingWriter:
                     "app_open_error": app_error,
                     "uri_open_returncode": uri_code,
                     "uri_open_error": uri_error,
-                    "vault_uri_open_returncode": vault_uri_code,
-                    "vault_uri_open_error": vault_uri_error,
+                    "path_uri_open_returncode": path_uri_code,
+                    "path_uri_open_error": path_uri_error,
                     "uri_target": str(self.graph_path),
                 }
             )
@@ -725,7 +728,7 @@ class MeetingWriter:
 
 
 def _obsidian_file_uri(path: Path) -> str:
-    return "obsidian://open?path=" + quote(str(path), safe="")
+    return "obsidian://open?path=" + quote(str(path), safe="/")
 
 
 def _obsidian_vault_file_uri(vault_name: str, file_name: str) -> str:

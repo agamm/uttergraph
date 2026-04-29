@@ -448,7 +448,7 @@ def test_choose_resume_or_new_selector_options_and_delete_title(tmp_path) -> Non
     assert not writer.root.exists()
 
 
-def test_try_open_obsidian_opens_exact_graph_file_uri(monkeypatch, tmp_path) -> None:
+def test_try_open_obsidian_opens_meeting_vault_uri(monkeypatch, tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
     home = tmp_path / "home"
     commands = []
@@ -473,13 +473,15 @@ def test_try_open_obsidian_opens_exact_graph_file_uri(monkeypatch, tmp_path) -> 
     parsed = urlparse(commands[1][1])
     assert parsed.scheme == "obsidian"
     assert parsed.netloc == "open"
-    assert parse_qs(parsed.query)["path"] == [str(writer.graph_path)]
+    query = parse_qs(parsed.query)
+    assert query["vault"] == [writer.root.name]
+    assert query["file"] == [writer.graph_path.name]
 
     config = json.loads((home / "Library" / "Application Support" / "obsidian" / "obsidian.json").read_text())
     assert list(config["vaults"].values())[0]["path"] == str(writer.root)
     events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
     open_event = next(event for event in events if event["type"] == "obsidian.open_attempted")
-    assert open_event["command"] == "open obsidian://open?path=<graph.md>"
+    assert open_event["command"] == "open obsidian://open?vault=<meeting>&file=graph.md"
     assert open_event["uri_target"] == str(writer.graph_path)
 
 
@@ -512,6 +514,7 @@ def test_try_open_obsidian_reports_uri_switch_failure(monkeypatch, tmp_path) -> 
     failed = next(event for event in events if event["type"] == "obsidian.open_failed")
     assert failed["uri_target"] == str(writer.graph_path)
     assert failed["uri_open_error"] == "vault not found"
+    assert failed["path_uri_open_error"] == "vault not found"
 
 
 def test_register_obsidian_vault_prunes_old_uttergraph_meetings(monkeypatch, tmp_path) -> None:
