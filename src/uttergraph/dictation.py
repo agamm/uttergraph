@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import array
 import json
+import math
+import os
 import queue
 import re
+import sys
 import threading
 import time
+import wave
 from dataclasses import dataclass
 from typing import Any, Optional, Set
 
 from .audio import AudioQueueLog, QueuedAudioChunk
-from .console import get_live_ui, say, show_action, show_action_busy
+from .console import get_live_ui, say, show_action_busy, show_status
 from .meeting import MeetingWriter
 
 
@@ -20,6 +25,7 @@ class DictationConfig:
     language: str = "en"
     chunking_strategy: str = "auto"
     stream: bool = True
+    silence_rms_threshold: float = 80.0
 
 
 class DictationTranscriber:
@@ -103,17 +109,35 @@ class DictationTranscriber:
         if not self._is_pending(chunk.chunk_id):
             return
         self._in_flight.add(chunk.chunk_id)
-        self.queue_log.mark_sent(chunk.chunk_id)
         started_at = time.monotonic()
-        show_action_busy("Dictating audio with speaker labels...")
-        self.writer.append_event(
-            {
-                "type": "dictation.chunk_started",
-                "chunk_id": chunk.chunk_id,
-                "duration_ms": chunk.duration_ms,
-            }
-        )
         try:
+            silence_rms = _wav_pcm16_rms(chunk.path)
+            threshold = _silence_rms_threshold(self.config.silence_rms_threshold)
+            if silence_rms is not None and silence_rms < threshold:
+                self.queue_log.mark_transcribed([chunk.chunk_id], item_id="silence:" + chunk.chunk_id)
+                self.writer.append_event(
+                    {
+                        "type": "dictation.chunk_skipped_local_silence",
+                        "chunk_id": chunk.chunk_id,
+                        "duration_ms": chunk.duration_ms,
+                        "rms": round(silence_rms, 2),
+                        "threshold": threshold,
+                    }
+                )
+                self._show_silent()
+                show_status("Skipped silent audio locally")
+                return
+
+            self.queue_log.mark_sent(chunk.chunk_id)
+            show_action_busy("Dictating audio with speaker labels...")
+            self.writer.append_event(
+                {
+                    "type": "dictation.chunk_started",
+                    "chunk_id": chunk.chunk_id,
+                    "duration_ms": chunk.duration_ms,
+                    "rms": round(silence_rms, 2) if silence_rms is not None else None,
+                }
+            )
             segments = self._transcribe_chunk(chunk)
             elapsed = time.monotonic() - started_at
             self.queue_log.mark_transcribed([chunk.chunk_id], item_id="dictation:" + chunk.chunk_id)
@@ -126,9 +150,10 @@ class DictationTranscriber:
                 }
             )
             if segments:
-                show_action("Transcribed " + str(len(segments)) + " speaker segment(s)")
+                show_status("Transcribed " + str(len(segments)) + " speaker segment(s)")
             else:
-                show_action("Skipped silent audio chunk")
+                self._show_silent()
+                show_status("Skipped silent audio chunk")
         except Exception as exc:
             self.queue_log.mark_error(chunk.chunk_id, str(exc))
             self.writer.append_event({"type": "dictation.error", "chunk_id": chunk.chunk_id, "error": str(exc)})
@@ -262,6 +287,11 @@ class DictationTranscriber:
         else:
             say("transcript: " + text)
 
+    def _show_silent(self) -> None:
+        ui = get_live_ui()
+        if ui is not None and ui.active:
+            ui.silent()
+
     def _is_pending(self, chunk_id: str) -> bool:
         return any(chunk.chunk_id == chunk_id for chunk in self.queue_log.pending_chunks())
 
@@ -302,3 +332,33 @@ def _segment_item_id(chunk: QueuedAudioChunk, payload: dict[str, Any], index: in
     else:
         suffix = str(index).zfill(4)
     return chunk.chunk_id + ":" + (suffix or str(index).zfill(4))
+
+
+def _silence_rms_threshold(default: float) -> float:
+    raw_value = os.environ.get("UTTERGRAPH_SILENCE_RMS_THRESHOLD")
+    if raw_value is None:
+        return default
+    try:
+        return max(0.0, float(raw_value))
+    except ValueError:
+        return default
+
+
+def _wav_pcm16_rms(path) -> Optional[float]:  # type: ignore[no-untyped-def]
+    try:
+        with wave.open(str(path), "rb") as handle:
+            if handle.getsampwidth() != 2:
+                return None
+            frames = handle.readframes(handle.getnframes())
+    except (OSError, wave.Error):
+        return None
+    if not frames:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(frames)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    total = sum(sample * sample for sample in samples)
+    return math.sqrt(total / len(samples))

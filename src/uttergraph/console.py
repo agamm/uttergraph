@@ -33,7 +33,7 @@ def get_live_ui() -> Optional["LiveTerminal"]:
 def say(message: str = "") -> None:
     ui = get_live_ui()
     if ui is not None and ui.active:
-        ui.message(message)
+        ui.status_event(message)
         return
     with _PRINT_LOCK:
         print(message, flush=True)
@@ -53,6 +53,14 @@ def show_action_busy(message: Optional[str]) -> None:
         ui.set_action_busy(message)
 
 
+def show_status(message: str) -> None:
+    ui = get_live_ui()
+    if ui is not None and ui.active:
+        ui.status_event(message)
+        return
+    say(message)
+
+
 def show_graph_queue_status(pending: int) -> None:
     ui = get_live_ui()
     if ui is not None and ui.active:
@@ -70,13 +78,19 @@ class LiveTerminal:
         self.summary = ""
         self.live_text = ""
         self.completed_live_text = ""
+        self.live_placeholder = "listening..."
         self.actions: list[str] = []
+        self.status_events: list[str] = []
         self.action_busy: Optional[str] = None
+        self.action_busy_started_at: Optional[float] = None
         self.graph_queue_pending = 0
         self._lock = threading.Lock()
+        self._render_lock = threading.Lock()
         self._original_termios = None
         self._console: Optional[Console] = None
         self._live: Optional[Live] = None
+        self._refresh_stop = threading.Event()
+        self._refresh_thread: Optional[threading.Thread] = None
         self._last_render = 0.0
 
     def start(self) -> None:
@@ -93,8 +107,15 @@ class LiveTerminal:
             transient=False,
         )
         self._live.start()
+        self._refresh_stop.clear()
+        self._refresh_thread = threading.Thread(target=self._refresh_loop, name="uttergraph-tui-refresh", daemon=True)
+        self._refresh_thread.start()
 
     def stop(self) -> None:
+        self._refresh_stop.set()
+        if self._refresh_thread is not None:
+            self._refresh_thread.join(timeout=1.0)
+            self._refresh_thread = None
         if self._original_termios is not None:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._original_termios)
             self._original_termios = None
@@ -113,12 +134,14 @@ class LiveTerminal:
         if not value:
             return
         with self._lock:
+            self.live_placeholder = "listening..."
             self.partial = _append_transcript_delta(self.partial, value)
             self.live_text = _join_transcript_text(self.completed_live_text, self.partial)
         self.render(force=True)
 
     def transcript(self, value: str) -> None:
         with self._lock:
+            self.live_placeholder = "listening..."
             if value:
                 self.completed_live_text = _sliding_window(
                     _join_transcript_text(self.completed_live_text, value),
@@ -128,9 +151,17 @@ class LiveTerminal:
             self.live_text = self.completed_live_text
         self.render()
 
+    def silent(self) -> None:
+        with self._lock:
+            self.partial = ""
+            self.completed_live_text = ""
+            self.live_text = ""
+            self.live_placeholder = "silent"
+        self.render(force=True)
+
     def message(self, value: str) -> None:
         if value:
-            self.action(value)
+            self.status_event(value)
 
     def action(self, value: str) -> None:
         with self._lock:
@@ -139,8 +170,20 @@ class LiveTerminal:
                 self.actions = self.actions[-3:]
         self.render()
 
+    def status_event(self, value: str) -> None:
+        with self._lock:
+            if value:
+                if not self.status_events or self.status_events[-1] != value:
+                    self.status_events.append(value)
+                    self.status_events = self.status_events[-3:]
+        self.render()
+
     def set_action_busy(self, value: Optional[str]) -> None:
         with self._lock:
+            if value and value != self.action_busy:
+                self.action_busy_started_at = time.monotonic()
+            elif not value:
+                self.action_busy_started_at = None
             self.action_busy = value
         self.render(force=True)
 
@@ -195,16 +238,27 @@ class LiveTerminal:
             if not force and throttle and now - self._last_render < 0.15:
                 return
             self._last_render = now
-            self._live.update(self._renderable(), refresh=True)
+            with self._render_lock:
+                self._live.update(self._renderable(), refresh=True)
+
+    def _refresh_loop(self) -> None:
+        while not self._refresh_stop.wait(0.25):
+            with self._lock:
+                should_refresh = self.active and bool(self.action_busy)
+            if should_refresh:
+                self.render(force=True)
 
     def _renderable(self) -> Group:
         with self._lock:
             status = self.status
             partial = self.partial
             live_text = self.live_text
+            live_placeholder = self.live_placeholder
             input_text = self.input_text
             actions = list(self.actions)
+            status_events = list(self.status_events)
             action_busy = self.action_busy
+            action_busy_started_at = self.action_busy_started_at
             graph_queue_pending = self.graph_queue_pending
             summary = self.summary
 
@@ -222,41 +276,76 @@ class LiveTerminal:
         if live_text:
             live_line.append(_sliding_window(live_text), style="bold yellow" if partial else "white")
         else:
-            live_line.append("listening...", style="dim")
+            live_line.append(live_placeholder, style="dim")
         header.add_row(live_line, Text("audio saved locally", style="dim"))
 
         panels = [
             Panel(header, box=box.ROUNDED, border_style="cyan", padding=(0, 1)),
         ]
 
-        if actions or action_busy or graph_queue_pending:
-            action_text = Text()
-            if action_busy:
-                action_text.append("◌ ", style="bold yellow")
-                action_text.append(action_busy, style="yellow")
+        status_panel = None
+        if action_busy or graph_queue_pending or status_events:
+            status_text = Text()
+            has_line = False
             if graph_queue_pending:
-                if action_busy:
-                    action_text.append("\n")
-                action_text.append("• ", style="yellow")
-                action_text.append(
-                    f"Graph queue: {graph_queue_pending} unfinished markdown update"
+                status_text.append(
+                    "Graph queue: "
+                    + str(graph_queue_pending)
+                    + " unfinished markdown update"
                     + ("s" if graph_queue_pending != 1 else ""),
                     style="bold yellow",
                 )
+                has_line = True
+            if action_busy:
+                if has_line:
+                    status_text.append("\n")
+                status_text.append(_spinner_frame() + " ", style="bold yellow")
+                status_text.append(action_busy, style="yellow")
+                if action_busy_started_at is not None:
+                    elapsed = int(time.monotonic() - action_busy_started_at)
+                    if elapsed >= 2:
+                        status_text.append(" " + str(elapsed) + "s", style="dim")
+                has_line = True
+            for event in status_events:
+                if has_line:
+                    status_text.append("\n")
+                status_text.append("• ", style="blue")
+                status_text.append(event, style="dim")
+                has_line = True
+            status_panel = Panel(
+                status_text,
+                title="Status",
+                box=box.ROUNDED,
+                border_style="blue",
+                padding=(0, 1),
+            )
+
+        action_panel = None
+        if actions:
+            action_text = Text()
             for index, action in enumerate(actions):
-                if index or action_busy or graph_queue_pending:
+                if index:
                     action_text.append("\n")
                 action_text.append("• ", style="green")
                 action_text.append(action, style="white")
-            panels.append(
-                Panel(
-                    action_text,
-                    title="Actions",
-                    box=box.ROUNDED,
-                    border_style="green",
-                    padding=(0, 1),
-                )
+            action_panel = Panel(
+                action_text,
+                title="Actions",
+                box=box.ROUNDED,
+                border_style="green",
+                padding=(0, 1),
             )
+
+        if action_panel is not None and status_panel is not None:
+            action_status = Table.grid(expand=True)
+            action_status.add_column(ratio=1)
+            action_status.add_column(ratio=1)
+            action_status.add_row(action_panel, status_panel)
+            panels.append(action_status)
+        elif action_panel is not None:
+            panels.append(action_panel)
+        elif status_panel is not None:
+            panels.append(status_panel)
 
         if summary:
             panels.append(
@@ -327,6 +416,11 @@ def _sliding_window(value: str, limit: int = 260) -> str:
     if len(clean) <= limit:
         return clean
     return "..." + clean[-limit:].lstrip()
+
+
+def _spinner_frame() -> str:
+    frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    return frames[int(time.monotonic() * 12) % len(frames)]
 
 
 class SetupTerminal:

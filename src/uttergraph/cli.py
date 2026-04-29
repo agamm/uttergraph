@@ -106,7 +106,11 @@ def start(args: argparse.Namespace) -> int:
                     title="Meeting Context",
                     detail="Add any context the agent should know before transcription starts.",
                 ).strip()
-            writer = MeetingWriter.create(meetings_dir=meetings_dir, title=title, context=context)
+            writer = MeetingWriter.create(
+                meetings_dir=meetings_dir,
+                title=title,
+                context=context,
+            )
             setup.message("Started meeting: " + title + "\n" + str(writer.root), title="Meeting")
 
         device = choose_input_device(args.input_device, prompt=setup.ask, selector=setup.select)

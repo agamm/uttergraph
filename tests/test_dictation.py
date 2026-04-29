@@ -51,9 +51,16 @@ class FailingAfterSegment:
         raise RuntimeError("stream failed")
 
 
-def make_chunk(writer: MeetingWriter, log: AudioQueueLog, chunk_id: str = "chunk-00000001") -> QueuedAudioChunk:
+def make_chunk(
+    writer: MeetingWriter,
+    log: AudioQueueLog,
+    chunk_id: str = "chunk-00000001",
+    *,
+    sample_value: int = 1000,
+) -> QueuedAudioChunk:
     path = writer.chunks_dir / (chunk_id + ".wav")
-    write_wav(path, b"\0\0" * 2400, 24000)
+    sample = int(sample_value).to_bytes(2, "little", signed=True)
+    write_wav(path, sample * 2400, 24000)
     chunk = QueuedAudioChunk(
         chunk_id=chunk_id,
         path=path,
@@ -109,7 +116,7 @@ def test_streaming_diarized_segments_write_transcript_and_graph(tmp_path) -> Non
 def test_silent_dictation_chunk_is_marked_done_without_graph_write(tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path, "Silence Test", "")
     log = AudioQueueLog(writer.audio_queue_path)
-    chunk = make_chunk(writer, log)
+    chunk = make_chunk(writer, log, sample_value=0)
     graph = FakeGraph()
     client = FakeClient([{"type": "transcript.text.done", "text": ""}])
     transcriber = DictationTranscriber(
@@ -125,8 +132,11 @@ def test_silent_dictation_chunk_is_marked_done_without_graph_write(tmp_path) -> 
 
     assert graph.turns == []
     assert log.pending_chunks() == []
+    assert client.audio.transcriptions.requests == []
     transcript = writer.transcript_path.read_text(encoding="utf-8")
     assert "Unknown speaker" not in transcript
+    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
+    assert any(event["type"] == "dictation.chunk_skipped_local_silence" for event in events)
 
 
 def test_dictation_error_leaves_chunk_pending_for_resume(monkeypatch, tmp_path) -> None:

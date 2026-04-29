@@ -11,37 +11,54 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from .console import show_action, show_action_busy, show_graph_queue_status
+from .console import show_action_busy, show_graph_queue_status, show_status
 from .meeting import Evidence, MeetingWriter, now_iso, safe_obsidian_name, short_text
 
 
 GRAPH_AGENT_INSTRUCTIONS = """You are the Uttergraph meeting graph writer.
 
-Extract only claims supported by the provided transcript or manual note.
-Do not add outside facts.
-The transcript may come from a physical room microphone with multiple speakers in one turn.
-Do not assume every transcript turn is spoken by the user or by a single person.
-When speaker identity is unclear, keep claims speaker-neutral and avoid creating people from pronouns alone.
-Noisy public-room audio may produce short ambient fragments. Do not create entities from a bare name,
-greeting, filler word, or isolated noun unless there is surrounding meeting context.
-Manual notes are authoritative corrections. If the user says one entity is another entity, merge them.
-Only create entities for durable, named things worth seeing in an Obsidian graph:
-- named people, organizations, products, projects, tools, decisions, risks, goals, metrics
-- specific roles only when they identify a person, not as standalone role nodes
-Do not create entity nodes for vague nouns like "situation", "things", "actions", "next steps", or a bare "project".
-If the text is important but too vague for a durable entity, do not force an entity.
-Prefer typed claims over co-mention relationships. Do not use "Mentioned with" style relationships unless no stronger
-relationship is supported. Extract durable facts as short subject-predicate-object claims when possible.
-Generalize the meeting schema from the conversation. It may be an interview, brainstorm, introduction,
-investment committee, business opportunity review, sales discovery, or something else. Keep a small memory of the
-best schema, canonical entity names, aliases, active threads, and terms that should not become graph nodes.
-Before creating a new entity, check whether it is probably an alias, duplicate, metric variant, or narrower wording
-of an existing concept in memory.
+Write a sparse, useful Obsidian graph from the provided transcript turn or manual note.
+
+Grounding:
+- Use only the provided input, graph memory, and known entities. Do not add outside facts.
+- The transcript may contain multiple speakers and noisy fragments from one room microphone.
+- Do not infer speaker identity from pronouns, greetings, fillers, or isolated words.
+- For batch input, read adjacent items as one contiguous passage. Reconstruct sentence fragments before extracting
+  graph changes, and ignore fragments that remain incomplete or purely conversational.
+- Manual notes are authoritative corrections; if the user says two entities are the same, merge them.
+- Web research is only for explicit lookup/research requests and must be returned as research_queries.
+
+Graph design:
+- Create only durable nodes worth seeing later: actors, organizations, products, projects, tools, decisions,
+  risks, goals, metrics, processes, major events, and major concepts.
+- Organizer hubs are allowed when they make the graph easier to reason with than literal topic nodes. Prefer hubs
+  such as Objectives, Success criteria, Value levers, Constraints, Risks, Options, or Open questions when the
+  transcript is explicitly organizing around them.
+- If text is important but too vague or noisy for a durable node, skip the entity rather than forcing one.
+- Prefer a central event/decision/concept node for multi-party relationships. Connect participants to that hub
+  with role labels instead of also creating duplicate direct pairwise edges.
+- For corporate transactions, keep transaction structure and company structure distinct when supported:
+  acquirer -> transaction, transaction -> acquired company, holding company -> brand/subsidiary, brand/subsidiary
+  -> transaction. Do not flatten all transaction participants into one hub when an ownership/brand layer is stated.
+- When the conversation asks what should be maximized or measured, create an Objectives or Success criteria hub.
+  Put the specific goal as a claim on that hub, then connect revenue, cost, risk, timeline, defensibility, and
+  other value levers to the hub.
+- Prefer claims and typed relationships over co-mentions. Never use "mentioned with" unless there is no stronger
+  supported relationship.
+- Every edge must explain why the nodes are connected. If the reason is only adjacency, topic proximity, or
+  co-mention, do not create the relationship.
+- Relationship labels must be short and specific, reading as "source entity -> relation -> target entity".
+- Relationships must be structured objects with both target and relation; never return bare relationship strings.
+- Before creating an entity, use graph memory and known entities to decide if it is an alias, duplicate, metric
+  variant, or narrower wording of an existing node.
+- Create actions only for explicit commitments, assigned follow-ups, or user-typed requests for action.
+
+Maintain memory for useful schema, canonical entity names, aliases, active threads, and terms that should not
+become graph nodes.
 Return JSON only with this shape:
 {
   "memory": {
-    "conversation_type": "case_interview|brainstorm|introduction|investment_committee|business_opportunity|sales_discovery|unknown",
-    "schema": ["short useful node/claim categories for this conversation"],
+    "schema": ["short useful node/claim patterns for this conversation"],
     "canonical_entities": [{"name": "Canonical name", "aliases": ["variant"]}],
     "active_threads": ["important thread"],
     "do_not_create_nodes": ["vague or noisy term"]
@@ -49,9 +66,11 @@ Return JSON only with this shape:
   "entities": [
     {
       "name": "Entity name",
-      "type": "person|organization|software|process|goal|metric|risk|decision|entity",
+      "type": "person|organization|software|process|goal|metric|risk|decision|event|concept|entity",
       "aliases": ["optional alias"],
-      "relationships": ["other entity names"],
+      "relationships": [
+        {"target": "Other entity name", "relation": "short supported relationship label"}
+      ],
       "claims": ["short supported claim with useful relationship verbs"],
       "evidence_summary": "short supported claim",
       "evidence_index": 0
@@ -67,6 +86,7 @@ Return JSON only with this shape:
 For single-item input, evidence_index is optional.
 For batch input with an "items" array, set evidence_index to the most relevant item index.
 Use research_queries only when the input explicitly asks to look up, research, or find out external information.
+Do not use research_queries just because a named company, product, regulation, or person appears.
 """
 
 
@@ -85,24 +105,6 @@ Return concise markdown with exactly these sections:
 ## Insights
 - 1-4 useful observations, uncertainties, risks, or decisions from the meeting.
 """
-
-
-GENERIC_ENTITY_NAMES = {
-    "action",
-    "actions",
-    "ceo role",
-    "issue",
-    "next step",
-    "next steps",
-    "piece",
-    "pieces",
-    "plan",
-    "project",
-    "situation",
-    "thing",
-    "things",
-    "topic",
-}
 
 
 @dataclass(frozen=True)
@@ -303,7 +305,6 @@ class GraphAgent:
         items: list[tuple[str, Evidence]],
     ) -> None:
         self.writer.update_graph_memory(update.get("memory"))
-        specific_project = self._specific_project_name(default_text)
         for merge in update.get("merges", []):
             if not isinstance(merge, dict):
                 continue
@@ -324,7 +325,7 @@ class GraphAgent:
             text = self._text_for_update_item(entity, default_text, items)
             raw_aliases = self._clean_string_list(entity.get("aliases"))
             claims = self._clean_string_list(entity.get("claims"))
-            name = self._canonical_entity_name(raw_name, text, specific_project)
+            name = self._canonical_entity_name(raw_name)
             if not name:
                 summary = str(entity.get("evidence_summary") or short_text(text))
                 self.writer.append_open_ended(summary, evidence)
@@ -343,12 +344,12 @@ class GraphAgent:
             raw_name = str(entity.get("name", "")).strip()
             if safe_obsidian_name(raw_name) != name:
                 aliases.append(raw_name)
-            relationships = []
-            for relationship in self._clean_string_list(entity.get("relationships")):
-                canonical = self._canonical_entity_name(relationship, text, specific_project)
-                target = valid_relationship_targets.get(canonical.casefold()) if canonical else None
-                if target and target != name:
-                    relationships.append(target)
+            relationships = self._clean_relationships(
+                value=entity.get("relationships"),
+                text=text,
+                valid_relationship_targets=valid_relationship_targets,
+                current_name=name,
+            )
             self.writer.upsert_entity_markdown(
                 name=name,
                 entity_type=self._clean_type(entity.get("type")),
@@ -531,6 +532,8 @@ class GraphAgent:
             "metric",
             "risk",
             "decision",
+            "event",
+            "concept",
             "entity",
         }
         clean = str(value or "entity").strip().lower()
@@ -546,52 +549,47 @@ class GraphAgent:
                 results.append(text)
         return results
 
-    def _canonical_entity_name(self, raw_name: str, text: str, specific_project: Optional[str]) -> str:
+    def _clean_relationships(
+        self,
+        *,
+        value: Any,
+        text: str,
+        valid_relationship_targets: dict[str, str],
+        current_name: str,
+    ) -> list[dict[str, str]]:
+        if not isinstance(value, Iterable) or isinstance(value, (str, bytes)):
+            return []
+        relationships: list[dict[str, str]] = []
+        seen_targets: set[str] = set()
+        for item in value:
+            if isinstance(item, dict):
+                raw_target = str(item.get("target") or "").strip()
+                relation = str(item.get("relation") or "").strip()
+            else:
+                continue
+            if not relation:
+                continue
+            canonical = self._canonical_entity_name(raw_target)
+            target = valid_relationship_targets.get(canonical.casefold()) if canonical else None
+            if not target or target == current_name:
+                continue
+            folded_target = target.casefold()
+            if folded_target in seen_targets:
+                continue
+            relationship = {"target": target}
+            if relation:
+                relationship["relation"] = relation
+            relationships.append(relationship)
+            seen_targets.add(folded_target)
+            if len(relationships) >= 4:
+                break
+        return relationships
+
+    def _canonical_entity_name(self, raw_name: str) -> str:
         name = safe_obsidian_name(raw_name)
-        lowered = name.lower()
-        if lowered in GENERIC_ENTITY_NAMES:
-            if lowered == "project" and specific_project:
-                return specific_project
+        if not name or len(name) > 120:
             return ""
-        if lowered == "leetcode 2027" and specific_project:
-            return specific_project
-        if lowered.endswith(" project"):
-            return name
-        if any(char.isdigit() for char in name):
-            return name
-        if name[:1].isupper():
-            return name
-        if self._looks_like_named_phrase(name):
-            return name
-        return ""
-
-    def _specific_project_name(self, text: str) -> Optional[str]:
-        patterns = [
-            r"\bproject\s+(?:about|called|named|for)\s+([A-Z][A-Za-z0-9]*(?:\s+[A-Za-z0-9]+){0,4})",
-            r"\b([A-Z][A-Za-z0-9]*(?:\s+[A-Za-z0-9]+){0,4})\s+project\b",
-        ]
-        for pattern in patterns:
-            match = re.search(pattern, text)
-            if match:
-                value = safe_obsidian_name(match.group(1))
-                if value.lower().endswith(" project"):
-                    return value
-                return value + " project"
-        existing_projects = [
-            path.stem
-            for path in self.writer.entities_dir.glob("*.md")
-            if path.stem.lower().endswith(" project")
-        ]
-        if len(existing_projects) == 1 and re.search(r"\b(project|it|that)\b", text, re.IGNORECASE):
-            return existing_projects[0]
-        return None
-
-    def _looks_like_named_phrase(self, name: str) -> bool:
-        tokens = name.split()
-        if len(tokens) < 2:
-            return False
-        meaningful = [token for token in tokens if token.lower() not in GENERIC_ENTITY_NAMES]
-        return bool(meaningful) and any(token[:1].isupper() for token in meaningful)
+        return name
 
 
 class GraphWorker:
@@ -632,7 +630,7 @@ class GraphWorker:
                 }
             )
             self._publish_queue_status()
-            show_action(
+            show_status(
                 f"Graph queue unfinished: {pending} markdown update"
                 + ("s" if pending != 1 else "")
                 + " will resume next time."
@@ -644,7 +642,7 @@ class GraphWorker:
             pending = self.pending_count()
             self.writer.append_event({"type": "graph_worker.stop_timeout", "pending_tasks": pending})
             self._publish_queue_status()
-            show_action(
+            show_status(
                 f"Graph queue unfinished: {pending} markdown update"
                 + ("s" if pending != 1 else "")
                 + " will resume next time."

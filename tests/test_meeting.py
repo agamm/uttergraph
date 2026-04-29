@@ -29,14 +29,14 @@ class FakeRunner:
                             "name": "Sarah",
                             "type": "person",
                             "aliases": [],
-                            "relationships": ["Slack"],
+                            "relationships": [{"target": "Slack", "relation": "Uses approvals in"}],
                             "evidence_summary": "Sarah was identified as a speaker.",
                         },
                         {
                             "name": "Slack",
                             "type": "software",
                             "aliases": [],
-                            "relationships": ["Sarah"],
+                            "relationships": [{"target": "Sarah", "relation": "Supports approvals for"}],
                             "evidence_summary": "Slack approvals were mentioned.",
                         },
                     ],
@@ -89,42 +89,6 @@ def test_graph_agent_writes_entities_actions_and_research_stub(tmp_path) -> None
     assert list(writer.research_dir.glob("*.md"))
 
 
-class GenericEntityRunner:
-    @staticmethod
-    async def run(agent, prompt):  # type: ignore[no-untyped-def]
-        return FakeAgentResult(
-            json.dumps(
-                {
-                    "entities": [
-                        {
-                            "name": "situation",
-                            "type": "entity",
-                            "aliases": [],
-                            "relationships": [],
-                            "evidence_summary": "The speaker is thinking about an unnamed situation.",
-                        },
-                        {
-                            "name": "Project",
-                            "type": "entity",
-                            "aliases": [],
-                            "relationships": [],
-                            "evidence_summary": "The project is not going the way the speaker wanted.",
-                        },
-                        {
-                            "name": "Leetcode 2027",
-                            "type": "entity",
-                            "aliases": [],
-                            "relationships": ["Project"],
-                            "evidence_summary": "Leetcode 2027 is the project being discussed.",
-                        },
-                    ],
-                    "actions": [],
-                    "research_queries": [],
-                }
-            )
-        )
-
-
 class FailingRunner:
     @staticmethod
     async def run(agent, prompt):  # type: ignore[no-untyped-def]
@@ -142,7 +106,12 @@ class GhostRelationshipRunner:
                             "name": "Alaska Air Group",
                             "type": "organization",
                             "aliases": [],
-                            "relationships": ["Alaska Air Group acquisition of Hawaiian Holdings"],
+                            "relationships": [
+                                {
+                                    "target": "Alaska Air Group acquisition of Hawaiian Holdings",
+                                    "relation": "Completed",
+                                }
+                            ],
                             "claims": ["Alaska Air Group acquired Hawaiian Holdings"],
                             "evidence_summary": "Alaska Air Group acquired Hawaiian Holdings.",
                         }
@@ -176,7 +145,6 @@ class ClaimMemoryRunner:
             json.dumps(
                 {
                     "memory": {
-                        "conversation_type": "case_interview",
                         "schema": ["Client", "Objective", "Metric", "Value lever"],
                         "canonical_entities": [
                             {"name": "Alaska Air Group", "aliases": ["Air Group", "Alaska"]}
@@ -213,10 +181,8 @@ def test_graph_agent_writes_claims_and_memory(tmp_path) -> None:
     assert "## Claims" in entity
     assert "Alaska Air Group acquired Hawaiian Holdings. Evidence: [[transcript#^seg-000001]]" in entity
     memory = writer.load_graph_memory()
-    assert memory["conversation_type"] == "case_interview"
     assert "post merger value" in memory["active_threads"]
     assert memory["canonical_entities"][0]["aliases"] == ["Air Group", "Alaska"]
-    assert ClaimMemoryRunner.prompts[0]["graph_memory"]["conversation_type"] == "unknown"
     assert ClaimMemoryRunner.prompts[0]["known_entities"] == []
 
 
@@ -230,23 +196,6 @@ def test_graph_index_has_one_line_per_entity(tmp_path) -> None:
 
     graph = writer.graph_path.read_text(encoding="utf-8")
     assert graph.count("[[HubSpot]]") == 1
-
-
-def test_graph_agent_filters_generic_entities_to_open_ended(tmp_path) -> None:
-    writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
-    graph = GraphAgent(writer, api_key="", agent=object(), runner=GenericEntityRunner)
-
-    evidence = writer.write_transcript_turn("Yeah, the project about Leetcode 2027.")
-    graph.process_transcript_turn(evidence.summary, evidence)
-
-    assert not (writer.entities_dir / "situation.md").exists()
-    assert not (writer.entities_dir / "Project.md").exists()
-    assert not (writer.entities_dir / "Leetcode 2027.md").exists()
-    assert (writer.entities_dir / "Leetcode 2027 project.md").exists()
-    entity = (writer.entities_dir / "Leetcode 2027 project.md").read_text(encoding="utf-8")
-    assert "[[Project]]" not in entity
-    open_ended = writer.open_ended_path.read_text(encoding="utf-8")
-    assert "unnamed situation" in open_ended
 
 
 class BatchRunner:
@@ -456,6 +405,7 @@ def test_try_open_obsidian_opens_meeting_vault_uri(monkeypatch, tmp_path) -> Non
     class FakeResult:
         returncode = 0
         stderr = ""
+        stdout = "false"
 
     def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
         commands.append(command)
@@ -468,37 +418,39 @@ def test_try_open_obsidian_opens_meeting_vault_uri(monkeypatch, tmp_path) -> Non
     monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
 
     assert writer.try_open_obsidian() is True
-    assert commands[0] == ["open", "-a", "Obsidian", str(writer.root)]
-    assert commands[1][0] == "open"
-    parsed = urlparse(commands[1][1])
+    assert commands[0][0] == "osascript"
+    assert commands[1] == ["open", "-a", "Obsidian", str(writer.root)]
+    assert commands[2][0] == "open"
+    parsed = urlparse(commands[2][1])
     assert parsed.scheme == "obsidian"
     assert parsed.netloc == "open"
     query = parse_qs(parsed.query)
-    assert query["vault"] == [writer.root.name]
     assert query["file"] == [writer.graph_path.name]
 
     config = json.loads((home / "Library" / "Application Support" / "obsidian" / "obsidian.json").read_text())
-    assert list(config["vaults"].values())[0]["path"] == str(writer.root)
+    vault_id = next(iter(config["vaults"].keys()))
+    assert config["vaults"][vault_id]["path"] == str(writer.root)
+    assert query["vault"] == [vault_id]
     events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
     open_event = next(event for event in events if event["type"] == "obsidian.open_attempted")
-    assert open_event["command"] == "open obsidian://open?vault=<meeting>&file=graph.md"
+    assert open_event["command"] == "open obsidian://open?vault=<vault-id>&file=graph.md"
     assert open_event["uri_target"] == str(writer.graph_path)
 
 
 def test_try_open_obsidian_reports_uri_switch_failure(monkeypatch, tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
     home = tmp_path / "home"
-    calls = 0
 
     class FakeResult:
-        def __init__(self, returncode: int, stderr: str = "") -> None:
+        def __init__(self, returncode: int, stderr: str = "", stdout: str = "") -> None:
             self.returncode = returncode
             self.stderr = stderr
+            self.stdout = stdout
 
     def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        if command[0] == "osascript":
+            return FakeResult(0, stdout="false")
+        if command[:3] == ["open", "-a", "Obsidian"]:
             return FakeResult(0)
         return FakeResult(1, "vault not found")
 
@@ -513,8 +465,7 @@ def test_try_open_obsidian_reports_uri_switch_failure(monkeypatch, tmp_path) -> 
     events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
     failed = next(event for event in events if event["type"] == "obsidian.open_failed")
     assert failed["uri_target"] == str(writer.graph_path)
-    assert failed["uri_open_error"] == "vault not found"
-    assert failed["path_uri_open_error"] == "vault not found"
+    assert failed["vault_uri_open_error"] == "vault not found"
 
 
 def test_register_obsidian_vault_prunes_old_uttergraph_meetings(monkeypatch, tmp_path) -> None:

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote
 
-from .console import say, show_action, show_action_busy
+from .console import say, show_action, show_action_busy, show_status
 
 
 BAD_OBSIDIAN_CHARS = re.compile(r"[#|^:\[\]]|%%")
@@ -83,7 +83,12 @@ class MeetingWriter:
         self._state = self._load_state()
 
     @classmethod
-    def create(cls, meetings_dir: Path, title: str, context: str = "") -> "MeetingWriter":
+    def create(
+        cls,
+        meetings_dir: Path,
+        title: str,
+        context: str = "",
+    ) -> "MeetingWriter":
         date_part = datetime.now().strftime("%Y-%m-%d")
         base_name = date_part + "-" + slugify(title)
         meetings_dir.mkdir(parents=True, exist_ok=True)
@@ -120,7 +125,11 @@ class MeetingWriter:
     def resume(cls, root: Path) -> "MeetingWriter":
         state_path = root / ".uttergraph" / "state.json"
         state = json.loads(state_path.read_text(encoding="utf-8"))
-        writer = cls(root=root, title=state.get("title", root.name), context=state.get("context", ""))
+        writer = cls(
+            root=root,
+            title=state.get("title", root.name),
+            context=state.get("context", ""),
+        )
         writer._ensure_structure()
         writer.append_event({"type": "meeting.resumed", "meeting_dir": str(root)})
         writer.record_status("resumed", "meeting resumed from existing vault")
@@ -212,7 +221,8 @@ class MeetingWriter:
                 "status": "created",
                 "counters": {},
             }
-        return json.loads(self.state_path.read_text(encoding="utf-8"))
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        return state
 
     def _save_state(self) -> None:
         with self._lock:
@@ -273,9 +283,6 @@ class MeetingWriter:
             return
         with self._lock:
             current = self.load_graph_memory()
-            conversation_type = str(memory.get("conversation_type") or "").strip()
-            if conversation_type and conversation_type != "unknown":
-                current["conversation_type"] = safe_obsidian_name(conversation_type, fallback="unknown")
             current["schema"] = _merge_text_list(current.get("schema"), memory.get("schema"), limit=12)
             current["active_threads"] = _merge_text_list(
                 current.get("active_threads"),
@@ -422,7 +429,7 @@ class MeetingWriter:
             )
             if not path.exists():
                 path.write_text(content, encoding="utf-8")
-                show_action("Queued web research: " + short_text(query, limit=90))
+                show_status("Queued web research: " + short_text(query, limit=90))
             self.append_event(
                 {
                     "type": "web_research",
@@ -443,21 +450,21 @@ class MeetingWriter:
         evidence_summary: str,
         source: str,
         aliases: Optional[Iterable[str]] = None,
-        relationships: Optional[Iterable[str]] = None,
+        relationships: Optional[Iterable[Any]] = None,
         claims: Optional[Iterable[str]] = None,
     ) -> Path:
         with self._lock:
             clean_name = safe_obsidian_name(name)
             path = self.entities_dir / (clean_name + ".md")
             aliases = [safe_obsidian_name(alias) for alias in (aliases or []) if alias.strip()]
-            relationships = [safe_obsidian_name(item) for item in (relationships or []) if item.strip()]
+            relationships = _normalize_relationships(relationships or [])
             claims = [short_text(claim, limit=240).rstrip(".") for claim in (claims or []) if claim.strip()]
             evidence_line = f"- {evidence.ref} {short_text(evidence_summary)}"
             claim_lines = [f"- {claim}. Evidence: {evidence.ref}" for claim in claims if claim]
             relationship_lines = [
-                f"- Related to {wikilink(other)}. Evidence: {evidence.ref}"
-                for other in relationships
-                if other != clean_name
+                f"- {relation} {wikilink(other)}. Evidence: {evidence.ref}"
+                for other, relation in relationships
+                if other != clean_name and relation
             ]
 
             if path.exists():
@@ -647,22 +654,19 @@ class MeetingWriter:
             say("Obsidian launch skipped: not macOS. Meeting directory: " + str(self.root))
             return False
         (self.root / ".obsidian").mkdir(exist_ok=True)
-        vault_id = self._register_obsidian_vault()
-        path_uri = _obsidian_file_uri(self.graph_path)
-        vault_uri = _obsidian_vault_file_uri(self.root.name, self.graph_path.name)
         show_action_busy("Opening Obsidian vault...")
+        was_running = _macos_app_is_running("Obsidian")
+        if was_running:
+            _quit_macos_app("Obsidian")
+            _wait_for_macos_app_to_quit("Obsidian", timeout=5.0)
+        vault_id = self._register_obsidian_vault()
+        vault_uri = _obsidian_vault_file_uri(vault_id, self.graph_path.name)
         app_code, app_error = _run_open_command(["open", "-a", "Obsidian", str(self.root)])
         if app_code == 0:
-            time.sleep(0.25)
-        uri_code, uri_error = _run_open_command(["open", vault_uri])
-        used_uri_command = "open obsidian://open?vault=<meeting>&file=graph.md"
-        path_uri_code = 0
-        path_uri_error = ""
-        if uri_code != 0:
-            path_uri_code, path_uri_error = _run_open_command(["open", path_uri])
-            if path_uri_code == 0:
-                uri_code = 0
-                used_uri_command = "open obsidian://open?path=<graph.md>"
+            time.sleep(1.0)
+        vault_uri_code, vault_uri_error = _run_open_command(["open", vault_uri])
+        uri_code = vault_uri_code
+        used_uri_command = "open obsidian://open?vault=<vault-id>&file=graph.md"
         show_action_busy(None)
         if uri_code != 0:
             if app_code == 0:
@@ -674,18 +678,17 @@ class MeetingWriter:
                 {
                     "type": "obsidian.open_failed",
                     "vault_id": vault_id,
-                    "command": "open obsidian://open?path=<graph.md>",
+                    "command": used_uri_command,
                     "app_open_returncode": app_code,
                     "app_open_error": app_error,
                     "uri_open_returncode": uri_code,
-                    "uri_open_error": uri_error,
-                    "path_uri_open_returncode": path_uri_code,
-                    "path_uri_open_error": path_uri_error,
+                    "vault_uri_open_returncode": vault_uri_code,
+                    "vault_uri_open_error": vault_uri_error,
                     "uri_target": str(self.graph_path),
                 }
             )
             return False
-        show_action("Opened Obsidian vault")
+        show_status("Opened Obsidian vault")
         self.append_event(
             {
                 "type": "obsidian.open_attempted",
@@ -693,6 +696,7 @@ class MeetingWriter:
                 "command": used_uri_command,
                 "fallback_command": "open -a Obsidian",
                 "app_open_returncode": app_code,
+                "restarted_running_app": was_running,
                 "uri_target": str(self.graph_path),
             }
         )
@@ -727,12 +731,25 @@ class MeetingWriter:
         self.record_status("paused", "meeting paused; run uttergraph start to continue")
 
 
-def _obsidian_file_uri(path: Path) -> str:
-    return "obsidian://open?path=" + quote(str(path), safe="/")
-
-
 def _obsidian_vault_file_uri(vault_name: str, file_name: str) -> str:
     return "obsidian://open?vault=" + quote(vault_name, safe="") + "&file=" + quote(file_name, safe="")
+
+
+def _macos_app_is_running(app_name: str) -> bool:
+    code, output, _ = _run_command(["osascript", "-e", f'application "{app_name}" is running'])
+    return code == 0 and output.strip().lower() == "true"
+
+
+def _quit_macos_app(app_name: str) -> None:
+    _run_command(["osascript", "-e", f'tell application "{app_name}" to quit'])
+
+
+def _wait_for_macos_app_to_quit(app_name: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _macos_app_is_running(app_name):
+            return
+        time.sleep(0.2)
 
 
 def _graph_has_entity(content: str, name: str) -> bool:
@@ -740,9 +757,36 @@ def _graph_has_entity(content: str, name: str) -> bool:
     return re.search(pattern, content, flags=re.MULTILINE) is not None
 
 
+def _normalize_relationships(relationships: Iterable[Any]) -> List[tuple[str, str]]:
+    normalized: List[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in relationships:
+        if isinstance(item, dict):
+            raw_target = str(item.get("target") or "").strip()
+            raw_relation = str(item.get("relation") or "").strip()
+        else:
+            continue
+        target = safe_obsidian_name(raw_target, fallback="").strip()
+        relation = _safe_relationship_label(raw_relation)
+        if not target or not relation:
+            continue
+        folded = target.casefold()
+        if folded in seen:
+            continue
+        normalized.append((target, relation))
+        seen.add(folded)
+    return normalized
+
+
+def _safe_relationship_label(value: str) -> str:
+    clean = re.sub(r"\s+", " ", value.strip())
+    clean = clean.replace("[[", "").replace("]]", "")
+    clean = clean.strip(". ")
+    return short_text(clean, limit=90).rstrip(".")
+
+
 def _empty_graph_memory() -> Dict[str, Any]:
     return {
-        "conversation_type": "unknown",
         "schema": [],
         "canonical_entities": [],
         "active_threads": [],
@@ -841,16 +885,21 @@ def _prune_old_uttergraph_vaults(vaults: Dict[str, Any], current_root: Path) -> 
 
 
 def _run_open_command(command: List[str]) -> tuple[int, str]:
+    code, _, error = _run_command(command, timeout=5)
+    return code, error
+
+
+def _run_command(command: List[str], timeout: float = 5) -> tuple[int, str, str]:
     try:
         result = subprocess.run(
             command,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
         )
     except OSError as exc:
-        return 1, str(exc)
+        return 1, "", str(exc)
     except subprocess.TimeoutExpired as exc:
-        return 1, str(exc)
-    return result.returncode, (result.stderr or "").strip()
+        return 1, "", str(exc)
+    return result.returncode, (result.stdout or "").strip(), (result.stderr or "").strip()
