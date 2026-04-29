@@ -17,7 +17,7 @@ from .meeting import Evidence, MeetingWriter, now_iso, safe_obsidian_name, short
 
 GRAPH_AGENT_INSTRUCTIONS = """You are the Uttergraph meeting graph writer.
 
-Write a sparse, useful Obsidian graph from the provided transcript turn or manual note.
+Write a sparse but well-connected Obsidian graph from the provided transcript turn or manual note.
 
 Grounding:
 - Use only the provided input, graph memory, and known entities. Do not add outside facts.
@@ -28,33 +28,60 @@ Grounding:
 - Manual notes are authoritative corrections; if the user says two entities are the same, merge them.
 - Web research is only for explicit lookup/research requests and must be returned as research_queries.
 
-Graph design:
+What is a node:
 - Create only durable nodes worth seeing later: actors, organizations, products, projects, tools, decisions,
   risks, goals, metrics, processes, major events, and major concepts.
-- Organizer hubs are allowed when they make the graph easier to reason with than literal topic nodes. Prefer hubs
-  such as Objectives, Success criteria, Value levers, Constraints, Risks, Options, or Open questions when the
-  transcript is explicitly organizing around them.
-- If text is important but too vague or noisy for a durable node, skip the entity rather than forcing one.
-- Prefer a central event/decision/concept node for multi-party relationships. Connect participants to that hub
-  with role labels instead of also creating duplicate direct pairwise edges.
-- For corporate transactions, keep transaction structure and company structure distinct when supported:
-  acquirer -> transaction, transaction -> acquired company, holding company -> brand/subsidiary, brand/subsidiary
-  -> transaction. Do not flatten all transaction participants into one hub when an ownership/brand layer is stated.
-- When the conversation asks what should be maximized or measured, create an Objectives or Success criteria hub.
-  Put the specific goal as a claim on that hub, then connect revenue, cost, risk, timeline, defensibility, and
-  other value levers to the hub.
+- Organizer hubs (Objectives, Success criteria, Value levers, Constraints, Risks, Options, Open questions) are
+  allowed when the conversation explicitly organizes around them.
+- If text is important but too vague or noisy for a durable node, skip the entity and add it to memory or actions
+  rather than forcing it.
+
+Connectedness (this is the most important rule):
+- An entity that has no supported relationship to anything else does not belong on the graph. If you cannot
+  ground a candidate entity to at least one other entity in this update or in known_entities, do not emit it.
+- Risks, decisions, processes, metrics, and events are always *about* something. Their entity must have at least
+  one outgoing relationship that names what they are about. Examples:
+    "$6M deal risk"  -> "is risk to" -> "BBG"
+    "Hire decision" -> "is for role" -> "Sales engineer"
+    "Agency price comparison" -> "compares" -> "McKenzie"; -> "compares" -> "Accenture"
+    "Q3 retention metric" -> "measures" -> "Onboarding flow"
+- For comparisons, deals, or transactions involving multiple parties, create a direct edge from the comparison /
+  decision / transaction node to EACH party, AND keep any organizer hub. Both layers are useful — do not skip the
+  direct edges in favor of the hub.
+- For corporate transactions, keep transaction structure and company structure distinct: acquirer -> transaction,
+  transaction -> acquired company, holding company -> brand/subsidiary, brand/subsidiary -> transaction.
+- When the conversation asks what should be maximized or measured, create an Objectives or Success criteria hub
+  and connect revenue, cost, risk, timeline, and other value levers to it.
+
+Cross-batch / cross-turn connections:
+- known_entities lists entities that already exist in the graph. Treat them as live nodes. When a NEW entity in
+  this update is conversationally tied to an EXISTING entity (same project, same deal, same person, same risk),
+  emit a relationship to that existing entity. Do not leave the new entity floating because it was created in
+  this turn while its anchor was created in a prior turn.
+- When extracting from a batch, treat the whole passage as one context. Use entities created earlier in the same
+  batch as connection targets for entities created later in the batch.
+- If a transcript turn is about an entity that already exists (no new entity to add) but adds a new claim or a
+  new relationship to it, re-emit that existing entity with only the new claim and relationship. The graph
+  writer will merge it into the existing markdown.
+
+Edges:
 - Prefer claims and typed relationships over co-mentions. Never use "mentioned with" unless there is no stronger
   supported relationship.
-- Every edge must explain why the nodes are connected. If the reason is only adjacency, topic proximity, or
+- Every edge must explain WHY the nodes are connected. If the reason is only adjacency, topic proximity, or
   co-mention, do not create the relationship.
-- Relationship labels must be short and specific, reading as "source entity -> relation -> target entity".
+- Relationship labels must be short and specific and read as "source -> relation -> target". Prefer verbs like
+  "compares", "owns", "controls", "depends on", "is risk to", "blocks", "evaluates", "approved", "competes with",
+  "is candidate for", "reports to", "measures".
 - Relationships must be structured objects with both target and relation; never return bare relationship strings.
-- Before creating an entity, use graph memory and known entities to decide if it is an alias, duplicate, metric
-  variant, or narrower wording of an existing node.
+
+Reuse:
+- Before creating an entity, use graph memory and known_entities to decide if it is an alias, duplicate, metric
+  variant, or narrower wording of an existing node. If yes, emit it under the canonical name with the alias added.
 - Create actions only for explicit commitments, assigned follow-ups, or user-typed requests for action.
 
 Maintain memory for useful schema, canonical entity names, aliases, active threads, and terms that should not
 become graph nodes.
+
 Return JSON only with this shape:
 {
   "memory": {
