@@ -18,33 +18,66 @@ class FakeAgentResult:
     final_output: str
 
 
-class FakeRunner:
-    @staticmethod
-    async def run(agent, prompt):  # type: ignore[no-untyped-def]
-        return FakeAgentResult(
-            json.dumps(
-                {
-                    "entities": [
-                        {
-                            "name": "Sarah",
-                            "type": "person",
-                            "aliases": [],
-                            "relationships": [{"target": "Slack", "relation": "Uses approvals in"}],
-                            "evidence_summary": "Sarah was identified as a speaker.",
-                        },
-                        {
-                            "name": "Slack",
-                            "type": "software",
-                            "aliases": [],
-                            "relationships": [{"target": "Sarah", "relation": "Supports approvals for"}],
-                            "evidence_summary": "Slack approvals were mentioned.",
-                        },
-                    ],
-                    "actions": ["follow up with Sarah about Slack approvals"],
-                    "research_queries": ["Acme product lines"],
-                }
-            )
-        )
+def _entity_md(name: str, *, type_: str, evidence_ref: str, summary: str = "", claims: list[str] | None = None, relationships: list[tuple[str, str]] | None = None, aliases: list[str] | None = None) -> str:
+    """Build a minimal entity markdown body for use in fake runners and tests."""
+    alias_block = "\n".join("  - " + alias for alias in (aliases or []))
+    if alias_block:
+        alias_block = "\n" + alias_block
+    parts = [
+        "---",
+        f"type: {type_}",
+        "source: meeting",
+        "confidence: low",
+        "aliases:" + (alias_block or " []"),
+        "---",
+        "",
+        f"# {name}",
+        "",
+        "## Evidence",
+        "",
+        f"- {evidence_ref} {summary or 'evidence summary'}",
+        "",
+        "## Claims",
+        "",
+    ]
+    parts.extend(f"- {claim}. Evidence: {evidence_ref}" for claim in (claims or []))
+    parts.extend(["", "## Relationships", ""])
+    parts.extend(f"- {relation} [[{target}]]. Evidence: {evidence_ref}" for target, relation in (relationships or []))
+    parts.append("")
+    return "\n".join(parts)
+
+
+class FakeToolRunner:
+    """Stand-in Runner that drives writer side-effects via a per-test callback.
+
+    The callback receives `(writer, prompt_dict)` and is expected to perform the
+    same writes the real tool-using agent would do: write_entity, append_action_line,
+    delete_entity, write_research_file, update_graph_memory, etc.
+    """
+
+    def __init__(self, writer, on_run, *, sleep_before_return: float = 0.0):
+        self.writer = writer
+        self.on_run = on_run
+        self.prompts: list[dict] = []
+        self.sleep_before_return = sleep_before_return
+        self.active = 0
+        self.max_active = 0
+        self._lock = threading.Lock()
+
+    async def run(self, agent, prompt):  # type: ignore[no-untyped-def]
+        with self._lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            data = json.loads(prompt)
+            self.prompts.append(data)
+            self.on_run(self.writer, data)
+            if self.sleep_before_return:
+                await asyncio.sleep(self.sleep_before_return)
+            return FakeAgentResult("")
+        finally:
+            with self._lock:
+                self.active -= 1
 
 
 def test_slugify_and_safe_obsidian_name() -> None:
@@ -66,7 +99,10 @@ def test_meeting_writer_creates_vault_shape(tmp_path) -> None:
     assert graph_config["showOrphans"] is False
 
     evidence = writer.write_transcript_turn("We use HubSpot for intake.")
-    writer.upsert_entity_markdown("HubSpot", "software", evidence, "Used for intake.", "meeting")
+    writer.write_entity(
+        "HubSpot",
+        _entity_md("HubSpot", type_="software", evidence_ref=evidence.ref, summary="Used for intake."),
+    )
 
     entity = writer.root / "entities" / "HubSpot.md"
     assert "[[transcript#^seg-000001]]" in entity.read_text(encoding="utf-8")
@@ -74,11 +110,47 @@ def test_meeting_writer_creates_vault_shape(tmp_path) -> None:
     assert any(event["type"] == "write_transcript_turn" for event in events)
 
 
+def _write_sarah_slack_research(writer, data):
+    """Tool simulation: write Sarah + Slack entities, append action, file research."""
+    items = data.get("items", [])
+    if not items:
+        return
+    ref = items[0]["evidence_ref"]
+    writer.write_entity(
+        "Sarah",
+        _entity_md(
+            "Sarah",
+            type_="person",
+            evidence_ref=ref,
+            summary="Sarah was identified as a speaker.",
+            relationships=[("Slack", "Uses approvals in")],
+        ),
+    )
+    writer.write_entity(
+        "Slack",
+        _entity_md(
+            "Slack",
+            type_="software",
+            evidence_ref=ref,
+            summary="Slack approvals were mentioned.",
+            relationships=[("Sarah", "Supports approvals for")],
+        ),
+    )
+    writer.append_action_line(f"- [ ] follow up with Sarah about Slack approvals. Evidence: {ref}")
+    writer.write_research_file(
+        "Acme product lines",
+        "---\nsource: web\nstatus: pending\n---\n\n# Acme product lines\n",
+    )
+
+
 def test_graph_agent_writes_entities_actions_and_research_stub(tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
-    graph = GraphAgent(writer, api_key="", agent=object(), runner=FakeRunner)
+    runner = FakeToolRunner(writer, _write_sarah_slack_research)
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=runner)
 
-    evidence = writer.write_manual_note("other speaker is Sarah. follow up with Sarah about Slack approvals. look up Acme product lines")
+    evidence = writer.write_manual_note(
+        "other speaker is Sarah. follow up with Sarah about Slack approvals. look up Acme product lines"
+    )
     graph.process_manual_note(evidence.summary, evidence)
 
     assert (writer.entities_dir / "Sarah.md").exists()
@@ -89,90 +161,34 @@ def test_graph_agent_writes_entities_actions_and_research_stub(tmp_path) -> None
     assert list(writer.research_dir.glob("*.md"))
 
 
-class FailingRunner:
-    @staticmethod
-    async def run(agent, prompt):  # type: ignore[no-untyped-def]
-        raise AssertionError("manual merge corrections should not call the model")
-
-
-class GhostRelationshipRunner:
-    @staticmethod
-    async def run(agent, prompt):  # type: ignore[no-untyped-def]
-        return FakeAgentResult(
-            json.dumps(
-                {
-                    "entities": [
-                        {
-                            "name": "Alaska Air Group",
-                            "type": "organization",
-                            "aliases": [],
-                            "relationships": [
-                                {
-                                    "target": "Alaska Air Group acquisition of Hawaiian Holdings",
-                                    "relation": "Completed",
-                                }
-                            ],
-                            "claims": ["Alaska Air Group acquired Hawaiian Holdings"],
-                            "evidence_summary": "Alaska Air Group acquired Hawaiian Holdings.",
-                        }
-                    ],
-                    "actions": [],
-                    "research_queries": [],
-                }
-            )
-        )
-
-
-def test_graph_agent_does_not_create_ghost_relationship_links(tmp_path) -> None:
-    writer = MeetingWriter.create(tmp_path, "Mock Interview", "")
-    graph = GraphAgent(writer, api_key="", agent=object(), runner=GhostRelationshipRunner)
-
-    evidence = writer.write_transcript_turn("Alaska Air Group acquired Hawaiian Holdings.")
-    graph.process_transcript_turn(evidence.summary, evidence)
-
-    entity = (writer.entities_dir / "Alaska Air Group.md").read_text(encoding="utf-8")
-    assert "[[Alaska Air Group acquisition of Hawaiian Holdings]]" not in entity
-    assert not (writer.entities_dir / "Alaska Air Group acquisition of Hawaiian Holdings.md").exists()
-
-
-class ClaimMemoryRunner:
-    prompts: list[dict] = []
-
-    @classmethod
-    async def run(cls, agent, prompt):  # type: ignore[no-untyped-def]
-        cls.prompts.append(json.loads(prompt))
-        return FakeAgentResult(
-            json.dumps(
-                {
-                    "memory": {
-                        "schema": ["Client", "Objective", "Metric", "Value lever"],
-                        "canonical_entities": [
-                            {"name": "Alaska Air Group", "aliases": ["Air Group", "Alaska"]}
-                        ],
-                        "active_threads": ["post merger value"],
-                        "do_not_create_nodes": ["generic value"],
-                    },
-                    "entities": [
-                        {
-                            "name": "Alaska Air Group",
-                            "type": "organization",
-                            "aliases": ["Air Group"],
-                            "relationships": [],
-                            "claims": ["Alaska Air Group acquired Hawaiian Holdings"],
-                            "evidence_summary": "Alaska Air Group acquired Hawaiian Holdings.",
-                        }
-                    ],
-                    "actions": [],
-                    "research_queries": [],
-                }
-            )
-        )
+def _write_alaska_with_memory(writer, data):
+    items = data.get("items", [])
+    ref = items[0]["evidence_ref"] if items else ""
+    writer.write_entity(
+        "Alaska Air Group",
+        _entity_md(
+            "Alaska Air Group",
+            type_="organization",
+            evidence_ref=ref,
+            summary="Alaska Air Group acquired Hawaiian Holdings.",
+            claims=["Alaska Air Group acquired Hawaiian Holdings"],
+            aliases=["Air Group"],
+        ),
+    )
+    writer.update_graph_memory(
+        {
+            "schema": ["Client", "Objective", "Metric", "Value lever"],
+            "canonical_entities": [{"name": "Alaska Air Group", "aliases": ["Air Group", "Alaska"]}],
+            "active_threads": ["post merger value"],
+            "do_not_create_nodes": ["generic value"],
+        }
+    )
 
 
 def test_graph_agent_writes_claims_and_memory(tmp_path) -> None:
-    ClaimMemoryRunner.prompts = []
     writer = MeetingWriter.create(tmp_path, "Mock Interview", "")
-    graph = GraphAgent(writer, api_key="", agent=object(), runner=ClaimMemoryRunner)
+    runner = FakeToolRunner(writer, _write_alaska_with_memory)
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=runner)
 
     evidence = writer.write_transcript_turn("Air Group has acquired Hawaiian Holdings.")
     graph.process_transcript_turn(evidence.summary, evidence)
@@ -183,7 +199,7 @@ def test_graph_agent_writes_claims_and_memory(tmp_path) -> None:
     memory = writer.load_graph_memory()
     assert "post merger value" in memory["active_threads"]
     assert memory["canonical_entities"][0]["aliases"] == ["Air Group", "Alaska"]
-    assert ClaimMemoryRunner.prompts[0]["known_entities"] == []
+    assert runner.prompts[0]["known_entity_names"] == []
 
 
 def test_graph_index_has_one_line_per_entity(tmp_path) -> None:
@@ -191,45 +207,48 @@ def test_graph_index_has_one_line_per_entity(tmp_path) -> None:
 
     first = writer.write_transcript_turn("We use HubSpot for intake.")
     second = writer.write_transcript_turn("HubSpot also supports renewals.")
-    writer.upsert_entity_markdown("HubSpot", "software", first, "Used for intake.", "meeting")
-    writer.upsert_entity_markdown("HubSpot", "software", second, "Supports renewals.", "meeting")
+    writer.write_entity(
+        "HubSpot",
+        _entity_md("HubSpot", type_="software", evidence_ref=first.ref, summary="Used for intake."),
+    )
+    writer.write_entity(
+        "HubSpot",
+        _entity_md("HubSpot", type_="software", evidence_ref=second.ref, summary="Supports renewals."),
+    )
 
     graph = writer.graph_path.read_text(encoding="utf-8")
     assert graph.count("[[HubSpot]]") == 1
 
 
-class BatchRunner:
-    def __init__(self) -> None:
-        self.calls = []
-
-    async def run(self, agent, prompt):  # type: ignore[no-untyped-def]
-        self.calls.append(json.loads(prompt))
-        return FakeAgentResult(json.dumps({"entities": [], "actions": [], "research_queries": []}))
+def _noop_tool_run(writer, data):
+    return None
 
 
-class ParallelBatchRunner:
-    def __init__(self) -> None:
-        self.active = 0
-        self.max_active = 0
-        self.calls = 0
-        self.lock = threading.Lock()
+class BatchRunner(FakeToolRunner):
+    """Empty runner used by worker tests that only check queue mechanics."""
 
-    async def run(self, agent, prompt):  # type: ignore[no-untyped-def]
-        with self.lock:
-            self.calls += 1
-            self.active += 1
-            self.max_active = max(self.max_active, self.active)
-        try:
-            await asyncio.sleep(0.05)
-            return FakeAgentResult(json.dumps({"entities": [], "actions": [], "research_queries": []}))
-        finally:
-            with self.lock:
-                self.active -= 1
+    def __init__(self, writer):
+        super().__init__(writer, _noop_tool_run)
+
+    @property
+    def calls(self):
+        return self.prompts
+
+
+class ParallelBatchRunner(FakeToolRunner):
+    """Like BatchRunner but introduces a sleep so concurrent calls overlap."""
+
+    def __init__(self, writer):
+        super().__init__(writer, _noop_tool_run, sleep_before_return=0.05)
+
+    @property
+    def calls(self):
+        return len(self.prompts)
 
 
 def test_graph_worker_batches_transcript_turns_and_marks_queue_done(monkeypatch, tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path, "Batch Test", "")
-    runner = BatchRunner()
+    runner = BatchRunner(writer)
     agent = GraphAgent(writer, api_key="", agent=object(), runner=runner)
     worker = GraphWorker(agent)
     monkeypatch.setattr(worker, "_batch_wait_seconds", lambda: 0.05)
@@ -249,7 +268,7 @@ def test_graph_worker_batches_transcript_turns_and_marks_queue_done(monkeypatch,
 
 def test_graph_worker_extracts_backlog_batches_in_parallel(monkeypatch, tmp_path) -> None:
     writer = MeetingWriter.create(tmp_path, "Parallel Batch Test", "")
-    runner = ParallelBatchRunner()
+    runner = ParallelBatchRunner(writer)
     agent = GraphAgent(writer, api_key="", agent=object(), runner=runner)
     worker = GraphWorker(agent)
     worker._max_parallel_extractions = 2
@@ -314,24 +333,40 @@ def test_graph_queue_pending_count_tracks_unfinished_tasks(tmp_path) -> None:
     assert loaded.pending_count() == 1
 
 
-def test_manual_note_can_merge_entities(tmp_path) -> None:
+def test_manual_note_merge_runs_through_agent_tools(tmp_path) -> None:
+    """Manual merges happen via the agent's read/write/delete tool calls, not a Python regex."""
     writer = MeetingWriter.create(tmp_path, "Acme Discovery", "")
     first = writer.write_transcript_turn("Anthony was mentioned.")
     second = writer.write_transcript_turn("Bob was mentioned.")
-    writer.upsert_entity_markdown("Anthony", "person", first, "Anthony was mentioned.", "meeting")
-    writer.upsert_entity_markdown("Bob", "person", second, "Bob was mentioned.", "meeting")
+    writer.write_entity("Anthony", _entity_md("Anthony", type_="person", evidence_ref=first.ref, summary="Anthony was mentioned."))
+    writer.write_entity("Bob", _entity_md("Bob", type_="person", evidence_ref=second.ref, summary="Bob was mentioned."))
 
-    graph = GraphAgent(writer, api_key="", agent=object(), runner=FailingRunner)
+    def merge_via_tools(writer, data):
+        items = data.get("items", [])
+        ref = items[0]["evidence_ref"] if items else ""
+        writer.write_entity(
+            "Bob",
+            _entity_md(
+                "Bob",
+                type_="person",
+                evidence_ref=ref,
+                summary="Manual correction: Anthony is Bob.",
+                aliases=["Anthony"],
+            ),
+        )
+        writer.delete_entity("Anthony")
+
+    runner = FakeToolRunner(writer, merge_via_tools)
+    graph = GraphAgent(writer, api_key="", agent=object(), runner=runner)
     evidence = writer.write_manual_note("merge anthony with bob, only bob real")
     graph.process_manual_note(evidence.summary, evidence)
 
     assert not (writer.entities_dir / "Anthony.md").exists()
     bob = (writer.entities_dir / "Bob.md").read_text(encoding="utf-8")
     assert "Anthony" in bob
-    assert "[[notes#^note-000001]]" in bob
-    graph = writer.graph_path.read_text(encoding="utf-8")
-    assert "[[Anthony]]" not in graph
-    assert "(entity)" not in graph
+    graph_md = writer.graph_path.read_text(encoding="utf-8")
+    assert "[[Anthony]]" not in graph_md
+    assert "[[Bob]]" in graph_md
 
 
 def test_meeting_resume_continues_counters(tmp_path) -> None:

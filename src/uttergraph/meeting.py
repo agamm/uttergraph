@@ -256,30 +256,6 @@ class MeetingWriter:
             return []
         return sorted(path.stem for path in self.entities_dir.glob("*.md"))
 
-    def entity_catalog(self, limit: int = 120) -> List[Dict[str, Any]]:
-        """Return enriched entity metadata for grounding the next extraction.
-
-        Each entry: {name, type, claims (latest 2), relationships (latest 4)}.
-        Sorted by file mtime descending (most recently touched first), capped.
-        """
-        if not self.entities_dir.exists():
-            return []
-        paths = sorted(
-            self.entities_dir.glob("*.md"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )[:limit]
-        catalog: List[Dict[str, Any]] = []
-        for path in paths:
-            try:
-                content = path.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            entry = _parse_entity_markdown(name=path.stem, content=content)
-            if entry is not None:
-                catalog.append(entry)
-        return catalog
-
     def recent_transcript_turns(
         self,
         *,
@@ -406,45 +382,6 @@ class MeetingWriter:
             )
             return evidence
 
-    def append_action(self, task: str, evidence: Evidence) -> None:
-        with self._lock:
-            clean_task = short_text(task, limit=220).rstrip(".")
-            line = f"- [ ] {clean_task}. Evidence: {evidence.ref}\n"
-            current = self.actions_path.read_text(encoding="utf-8")
-            if line in current:
-                return
-            with self.actions_path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
-            show_action("Added action item: " + clean_task)
-            self.append_event(
-                {
-                    "type": "action_item",
-                    "task": clean_task,
-                    "evidence": evidence.ref,
-                    "source": evidence.source,
-                }
-            )
-
-    def append_open_ended(self, note: str, evidence: Evidence) -> None:
-        with self._lock:
-            clean_note = short_text(note, limit=260).rstrip(".")
-            if not clean_note:
-                return
-            line = f"- {clean_note}. Evidence: {evidence.ref}\n"
-            current = self.open_ended_path.read_text(encoding="utf-8")
-            if line in current:
-                return
-            with self.open_ended_path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
-            self.append_event(
-                {
-                    "type": "open_ended_note",
-                    "note": clean_note,
-                    "evidence": evidence.ref,
-                    "source": evidence.source,
-                }
-            )
-
     def write_summary(self, content: str) -> None:
         with self._lock:
             clean_content = content.strip()
@@ -453,216 +390,103 @@ class MeetingWriter:
             _atomic_write_text(self.summary_path, "# Summary\n\n" + clean_content + "\n")
             self.append_event({"type": "summary_written", "path": str(self.summary_path)})
 
-    def write_research_request(self, query: str, evidence: Evidence) -> Path:
-        with self._lock:
-            name = safe_obsidian_name(short_text(query, limit=64), fallback="research-request")
-            path = self.research_dir / (slugify(name, fallback="research-request") + ".md")
-            content = (
-                "---\n"
-                "source: web\n"
-                "status: pending\n"
-                "---\n\n"
-                f"# External Research Request: {name}\n\n"
-                f"Requested from manual note. Evidence: {evidence.ref}\n\n"
-                "No external facts have been fetched yet.\n"
-            )
-            if not path.exists():
-                _atomic_write_text(path, content)
-                show_status("Queued web research: " + short_text(query, limit=90))
-            self.append_event(
-                {
-                    "type": "web_research",
-                    "status": "pending",
-                    "query": query,
-                    "evidence": evidence.ref,
-                    "path": str(path),
-                    "source": "web",
-                }
-            )
-            return path
+    # ─── Entity-file primitives (used by the tool-using agents) ─────────────
 
-    def upsert_entity_markdown(
-        self,
-        name: str,
-        entity_type: str,
-        evidence: Evidence,
-        evidence_summary: str,
-        source: str,
-        aliases: Optional[Iterable[str]] = None,
-        relationships: Optional[Iterable[Any]] = None,
-        claims: Optional[Iterable[str]] = None,
-    ) -> Path:
+    def read_entity(self, name: str) -> str:
+        """Return the entity's markdown content, or "" if it does not exist."""
+        clean_name = safe_obsidian_name(name)
+        path = self.entities_dir / (clean_name + ".md")
+        with self._lock:
+            if not path.exists():
+                return ""
+            return path.read_text(encoding="utf-8")
+
+    def write_entity(self, name: str, content: str) -> Path:
+        """Atomically create or overwrite an entity file. Refreshes the graph index."""
         with self._lock:
             clean_name = safe_obsidian_name(name)
             path = self.entities_dir / (clean_name + ".md")
-            aliases = [safe_obsidian_name(alias) for alias in (aliases or []) if alias.strip()]
-            relationships = _normalize_relationships(relationships or [])
-            claims = [short_text(claim, limit=240).rstrip(".") for claim in (claims or []) if claim.strip()]
-            evidence_line = f"- {evidence.ref} {short_text(evidence_summary)}"
-            claim_lines = [f"- {claim}. Evidence: {evidence.ref}" for claim in claims if claim]
-            relationship_lines = [
-                f"- {relation} {wikilink(other)}. Evidence: {evidence.ref}"
-                for other, relation in relationships
-                if other != clean_name and relation
-            ]
-
-            if path.exists():
-                content = path.read_text(encoding="utf-8")
-                changed = False
-                updated_content = self._append_aliases(content, aliases)
-                if updated_content != content:
-                    content = updated_content
-                    changed = True
-                if evidence.ref not in content:
-                    content = self._append_to_section(content, "## Evidence", evidence_line)
-                    changed = True
-                for line in claim_lines:
-                    if line not in content:
-                        content = self._append_to_section(content, "## Claims", line)
-                        changed = True
-                for line in relationship_lines:
-                    if line not in content:
-                        content = self._append_to_section(content, "## Relationships", line)
-                        changed = True
-                if changed:
-                    _atomic_write_text(path, content)
-                    show_action("Updated entity [[" + clean_name + "]]")
-            else:
-                alias_block = "[]"
-                if aliases:
-                    alias_block = "\n" + "\n".join("  - " + alias for alias in aliases)
-                rel_block = ""
-                if relationship_lines:
-                    rel_block = "\n".join(relationship_lines) + "\n"
-                claim_block = ""
-                if claim_lines:
-                    claim_block = "\n".join(claim_lines) + "\n"
-                _atomic_write_text(
-                    path,
-                    "---\n"
-                    f"type: {entity_type}\n"
-                    f"source: {source}\n"
-                    "confidence: low\n"
-                    f"aliases: {alias_block}\n"
-                    "---\n\n"
-                    f"# {clean_name}\n\n"
-                    "## Evidence\n\n"
-                    f"{evidence_line}\n\n"
-                    "## Claims\n\n"
-                    f"{claim_block}\n"
-                    "## Relationships\n\n"
-                    f"{rel_block}",
-                )
-                show_action("Created entity [[" + clean_name + "]]")
-
-            graph_content = self.graph_path.read_text(encoding="utf-8")
-            if not _graph_has_entity(graph_content, clean_name):
-                graph_line = f"- {wikilink(clean_name)} ({entity_type}). Evidence: {evidence.ref}\n"
-                with self.graph_path.open("a", encoding="utf-8") as handle:
-                    handle.write(graph_line)
-
+            existed = path.exists()
+            _atomic_write_text(path, content)
+            self._refresh_graph_index()
             self.append_event(
                 {
-                    "type": "upsert_entity_markdown",
+                    "type": "entity.updated" if existed else "entity.created",
                     "entity": clean_name,
-                    "entity_type": entity_type,
-                    "evidence": evidence.ref,
-                    "source": source,
                     "path": str(path),
+                }
+            )
+            show_action(("Updated" if existed else "Created") + " entity [[" + clean_name + "]]")
+            return path
+
+    def delete_entity(self, name: str) -> bool:
+        """Delete an entity file. Refreshes the graph index. Returns False if it didn't exist."""
+        with self._lock:
+            clean_name = safe_obsidian_name(name)
+            path = self.entities_dir / (clean_name + ".md")
+            if not path.exists():
+                return False
+            path.unlink()
+            self._refresh_graph_index()
+            self.append_event({"type": "entity.deleted", "entity": clean_name})
+            show_action("Deleted entity [[" + clean_name + "]]")
+            return True
+
+    def append_action_line(self, line: str) -> bool:
+        """Append a raw markdown line to actions.md. Skips duplicates. Returns whether it was added."""
+        with self._lock:
+            stripped = line.rstrip("\n")
+            if not stripped.strip():
+                return False
+            current = self.actions_path.read_text(encoding="utf-8")
+            if stripped in current:
+                return False
+            with self.actions_path.open("a", encoding="utf-8") as handle:
+                handle.write(stripped + "\n")
+            show_action("Action: " + short_text(stripped, limit=200))
+            self.append_event({"type": "action_item", "line": stripped})
+            return True
+
+    def append_open_ended_line(self, line: str) -> bool:
+        """Append a raw markdown line to open_ended.md. Skips duplicates."""
+        with self._lock:
+            stripped = line.rstrip("\n")
+            if not stripped.strip():
+                return False
+            current = self.open_ended_path.read_text(encoding="utf-8")
+            if stripped in current:
+                return False
+            with self.open_ended_path.open("a", encoding="utf-8") as handle:
+                handle.write(stripped + "\n")
+            self.append_event({"type": "open_ended_note", "line": stripped})
+            return True
+
+    def write_research_file(self, name: str, content: str) -> Path:
+        """Create a research request file under research/ if not already present."""
+        with self._lock:
+            slug = slugify(name, fallback="research-request")
+            path = self.research_dir / (slug + ".md")
+            existed = path.exists()
+            if not existed:
+                _atomic_write_text(path, content)
+                show_status("Queued web research: " + short_text(name, limit=90))
+            self.append_event(
+                {
+                    "type": "web_research",
+                    "path": str(path),
+                    "source": "web",
+                    "existed": existed,
                 }
             )
             return path
 
-    def merge_entity(self, from_name: str, to_name: str, evidence: Evidence) -> None:
-        with self._lock:
-            source_name = self._resolve_entity_name(from_name)
-            target_name = self._resolve_entity_name(to_name)
-            if source_name.casefold() == target_name.casefold():
-                return
-
-            target_path = self.entities_dir / (target_name + ".md")
-            entity_type = self._read_entity_type(target_path) or "entity"
-            self.upsert_entity_markdown(
-                name=target_name,
-                entity_type=entity_type,
-                evidence=evidence,
-                evidence_summary=f"Manual correction: {source_name} is {target_name}.",
-                source="manual",
-                aliases=[source_name],
-            )
-            self._replace_wikilink_everywhere(source_name, target_name)
-            source_path = self.entities_dir / (source_name + ".md")
-            if source_path.exists():
-                source_path.unlink()
-            show_action("Merged entity [[" + source_name + "]] into [[" + target_name + "]]")
-            self.append_event(
-                {
-                    "type": "merge_entity",
-                    "from": source_name,
-                    "to": target_name,
-                    "evidence": evidence.ref,
-                    "source": evidence.source,
-                }
-            )
-
-    def _read_entity_type(self, path: Path) -> Optional[str]:
-        if not path.exists():
-            return None
-        match = re.search(r"^type:\s*(.+?)\s*$", path.read_text(encoding="utf-8"), flags=re.MULTILINE)
-        if not match:
-            return None
-        return match.group(1).strip()
-
-    def _resolve_entity_name(self, name: str) -> str:
-        clean_name = safe_obsidian_name(name)
-        for path in self.entities_dir.glob("*.md"):
-            if path.stem.casefold() == clean_name.casefold():
-                return path.stem
-        return clean_name
-
-    def _replace_wikilink_everywhere(self, from_name: str, to_name: str) -> None:
-        old_link = wikilink(from_name)
-        new_link = wikilink(to_name)
-        for path in [self.graph_path, self.actions_path, self.open_ended_path, self.summary_path]:
-            self._replace_text(path, old_link, new_link)
-        for path in self.entities_dir.glob("*.md"):
-            self._replace_text(path, old_link, new_link)
-
-    def _replace_text(self, path: Path, old: str, new: str) -> None:
-        if not path.exists():
-            return
-        content = path.read_text(encoding="utf-8")
-        updated = content.replace(old, new)
-        if updated != content:
-            _atomic_write_text(path, updated)
-
-    def _append_aliases(self, content: str, aliases: Iterable[str]) -> str:
-        clean_aliases = [safe_obsidian_name(alias) for alias in aliases if alias.strip()]
-        if not clean_aliases:
-            return content
-        existing = set(re.findall(r"^\s*-\s+(.+?)\s*$", content, flags=re.MULTILINE))
-        additions = [alias for alias in clean_aliases if alias not in existing and alias not in content.splitlines()[:8]]
-        if not additions:
-            return content
-        if "aliases: []" in content:
-            alias_block = "aliases:\n" + "\n".join("  - " + alias for alias in additions)
-            return content.replace("aliases: []", alias_block, 1)
-        alias_match = re.search(r"^aliases:\s*\n((?:\s+- .+\n)*)", content, flags=re.MULTILINE)
-        if alias_match:
-            insert_at = alias_match.end()
-            return content[:insert_at] + "".join("  - " + alias + "\n" for alias in additions) + content[insert_at:]
-        return content.replace("---\n\n", "---\naliases:\n" + "".join("  - " + alias + "\n" for alias in additions) + "\n", 1)
-
-    def _append_to_section(self, content: str, heading: str, line: str) -> str:
-        if heading not in content:
-            return content.rstrip() + f"\n\n{heading}\n\n{line}\n"
-        marker = heading + "\n"
-        index = content.index(marker) + len(marker)
-        next_heading = content.find("\n## ", index)
-        insert_at = len(content) if next_heading == -1 else next_heading
-        section = content[index:insert_at]
-        prefix = "" if section.endswith("\n") else "\n"
-        return content[:insert_at] + prefix + line + "\n" + content[insert_at:]
+    def _refresh_graph_index(self) -> None:
+        """Regenerate graph.md as a derived index of every entity file."""
+        names = sorted(path.stem for path in self.entities_dir.glob("*.md"))
+        lines = ["# Meeting Graph", ""]
+        for name in names:
+            lines.append("- " + wikilink(name))
+        _atomic_write_text(self.graph_path, "\n".join(lines) + "\n")
 
     def _ensure_obsidian_graph_defaults(self) -> None:
         obsidian_dir = self.root / ".obsidian"
@@ -791,39 +615,6 @@ def _wait_for_macos_app_to_quit(app_name: str, timeout: float) -> None:
         time.sleep(0.2)
 
 
-def _graph_has_entity(content: str, name: str) -> bool:
-    pattern = r"^-\s+\[\[" + re.escape(safe_obsidian_name(name)) + r"\]\]\s+\("
-    return re.search(pattern, content, flags=re.MULTILINE) is not None
-
-
-def _normalize_relationships(relationships: Iterable[Any]) -> List[tuple[str, str]]:
-    normalized: List[tuple[str, str]] = []
-    seen: set[str] = set()
-    for item in relationships:
-        if isinstance(item, dict):
-            raw_target = str(item.get("target") or "").strip()
-            raw_relation = str(item.get("relation") or "").strip()
-        else:
-            continue
-        target = safe_obsidian_name(raw_target, fallback="").strip()
-        relation = _safe_relationship_label(raw_relation)
-        if not target or not relation:
-            continue
-        folded = target.casefold()
-        if folded in seen:
-            continue
-        normalized.append((target, relation))
-        seen.add(folded)
-    return normalized
-
-
-def _safe_relationship_label(value: str) -> str:
-    clean = re.sub(r"\s+", " ", value.strip())
-    clean = clean.replace("[[", "").replace("]]", "")
-    clean = clean.strip(". ")
-    return short_text(clean, limit=90).rstrip(".")
-
-
 def _empty_graph_memory() -> Dict[str, Any]:
     return {
         "schema": [],
@@ -831,42 +622,6 @@ def _empty_graph_memory() -> Dict[str, Any]:
         "active_threads": [],
         "do_not_create_nodes": [],
     }
-
-
-def _parse_entity_markdown(*, name: str, content: str) -> Optional[Dict[str, Any]]:
-    type_match = re.search(r"^type:\s*(.+?)\s*$", content, flags=re.MULTILINE)
-    entity_type = type_match.group(1).strip() if type_match else "entity"
-    claims = _extract_section_bullets(content, "## Claims", limit=2, strip_evidence=True)
-    relationships = _extract_section_bullets(content, "## Relationships", limit=4, strip_evidence=True)
-    entry: Dict[str, Any] = {"name": name, "type": entity_type}
-    if claims:
-        entry["claims"] = claims
-    if relationships:
-        entry["relationships"] = relationships
-    return entry
-
-
-def _extract_section_bullets(content: str, heading: str, *, limit: int, strip_evidence: bool) -> List[str]:
-    if heading not in content:
-        return []
-    start = content.index(heading) + len(heading)
-    next_heading = content.find("\n## ", start)
-    section = content[start:] if next_heading == -1 else content[start:next_heading]
-    results: List[str] = []
-    for line in section.splitlines():
-        stripped = line.lstrip()
-        if not stripped.startswith("- "):
-            continue
-        bullet = stripped[2:].strip()
-        if strip_evidence:
-            evidence_index = bullet.rfind(". Evidence:")
-            if evidence_index != -1:
-                bullet = bullet[:evidence_index].strip()
-        if bullet:
-            results.append(bullet)
-            if len(results) >= limit:
-                break
-    return results
 
 
 def _read_recent_events(

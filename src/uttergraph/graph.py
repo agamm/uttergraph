@@ -4,44 +4,83 @@ import asyncio
 import json
 import os
 import queue
-import re
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, Optional
 
 from .console import show_action_busy, show_action_tokens, show_graph_queue_status, show_status
-from .meeting import Evidence, MeetingWriter, now_iso, safe_obsidian_name, short_text
+from .meeting import Evidence, MeetingWriter, now_iso
 
 
-GRAPH_AGENT_INSTRUCTIONS = """You are the Uttergraph meeting graph writer.
+GRAPH_AGENT_INSTRUCTIONS = """You are the Uttergraph meeting graph editor.
 
-Write a sparse but well-connected Obsidian graph from the provided transcript turn or manual note.
+You edit an Obsidian vault directly via tools. You receive a transcript turn or batch of turns plus meeting
+context, the running graph_memory, the list of existing entity names, and the last few transcript turns / manual
+notes. Use the tools to read existing entity files, write new or updated entity files, and append actions or
+research requests as needed. Do NOT return structured JSON — all writes happen via tool calls. Your final
+assistant message can be a brief plain-text status or empty.
 
-Inputs you receive:
-- meeting.title and meeting.context: the user-provided framing for this conversation. Read them first; they tell
-  you what kind of meeting it is (sales call, case interview, brainstorm, investment committee, etc.) and who the
-  participants are. Use them to disambiguate references and to pick edge labels that fit the domain.
-- graph_memory: the running schema, canonical entity names, active threads, and terms that should not become
-  nodes for this conversation.
-- known_entities: existing graph nodes with their type, latest claims, and current relationships. Treat these as
-  live nodes you can reference. Use them to (a) decide if a candidate is a duplicate or alias, (b) connect new
-  entities back to existing ones, and (c) update an existing entity with a new claim or relationship instead of
-  creating a near-duplicate.
-- recent_transcript_turns: the 2-4 transcript turns immediately before the current item(s). Use them only to
-  resolve antecedents like "they", "this project", "the deal" — do not extract new entities from them.
-- recent_manual_notes: the user's most recent manual corrections / hints. Always honor them.
-- text or items: the actual passage to extract graph changes from.
+Tools you can call:
+- list_entities() -> list of all current entity names.
+- read_entity(name) -> the markdown content of an entity, or "" if it doesn't exist.
+- write_entity(name, content) -> create or overwrite the entity markdown file with the FULL new content.
+- delete_entity(name) -> delete an entity file (use after merging its content into a canonical sibling).
+- append_action(line) -> append a single markdown bullet to actions.md (e.g. "- [ ] do X. Evidence: [[...]]").
+- append_open_ended(line) -> append an unstructured insight bullet to open_ended.md.
+- file_research_request(name, content) -> create a research request markdown file under research/.
+- update_graph_memory(memory_json) -> merge schema, canonical_entities, active_threads, do_not_create_nodes.
+
+Workflow for each batch:
+1. Read the meeting title/context, graph_memory, known entity names, recent context, and the items to process.
+2. For each entity you want to add or update:
+   a. read_entity(name) FIRST if the name is in known_entities or might already exist.
+   b. Compose the new full markdown content. PRESERVE existing Evidence/Claims/Relationships bullets and
+      APPEND new ones; never drop content unless deduplicating exact duplicates.
+   c. write_entity(name, content) with the new full content.
+3. To merge a duplicate: read both entities, write the merged content under the canonical name (with the
+   former name added to aliases), then delete_entity(former_name).
+4. For action items, file via append_action with one complete markdown bullet per call.
+5. For research lookups the user asked for, file via file_research_request.
+6. For unstructured insights worth keeping but not tied to one entity, append_open_ended.
+7. Optionally call update_graph_memory to record schema, canonical names, threads, or do-not-create terms.
+
+Markdown shape for an entity file (follow exactly):
+---
+type: <person|organization|software|process|goal|metric|risk|decision|event|concept|entity>
+source: <meeting|manual|auto>
+confidence: <low|medium|high>
+aliases:
+  - alias 1
+---
+
+# Entity Name
+
+## Evidence
+
+- [[transcript#^seg-XXX]] short evidence summary
+
+## Claims
+
+- Short supported claim. Evidence: [[transcript#^seg-XXX]]
+
+## Relationships
+
+- relation verb [[Other Entity]]. Evidence: [[transcript#^seg-XXX]]
+
+Use the same `[[transcript#^seg-XXX]]` (or `[[notes#^note-XXX]]`) ref shown in the items you are processing.
 
 Grounding:
-- Use only the provided input, recent context, graph memory, and known entities. Do not add outside facts.
+- Use only the provided input, recent context, graph memory, and known entity names. Do not add outside facts.
 - The transcript may contain multiple speakers and noisy fragments from one room microphone.
 - Do not infer speaker identity from pronouns, greetings, fillers, or isolated words.
-- For batch input, read adjacent items as one contiguous passage. Reconstruct sentence fragments before extracting
-  graph changes, and ignore fragments that remain incomplete or purely conversational.
-- Manual notes are authoritative corrections; if the user says two entities are the same, merge them.
-- Web research is only for explicit lookup/research requests and must be returned as research_queries.
+- For batch input, read adjacent items as one contiguous passage. Reconstruct sentence fragments before
+  extracting graph changes, and ignore fragments that remain incomplete or purely conversational.
+- Manual notes are authoritative corrections; if the user says two entities are the same, merge them via the
+  delete_entity flow.
+- File a research request only when the input explicitly asks to look up, research, or find out external
+  information.
 
 What is a node:
 - Create only durable nodes worth seeing later: actors, organizations, products, projects, tools, decisions,
@@ -110,7 +149,7 @@ Edges:
 - Relationship labels must be short and specific and read as "source -> relation -> target". Prefer verbs like
   "compares", "owns", "controls", "depends on", "is risk to", "blocks", "evaluates", "approved", "competes with",
   "is candidate for", "reports to", "measures".
-- Relationships must be structured objects with both target and relation; never return bare relationship strings.
+- Relationship bullets must read as "relation verb [[Other Entity]]. Evidence: [[ref]]".
 
 Naming:
 - Use the canonical formal name of the real-world entity. Colloquial, abbreviated, partial, pluralized, or
@@ -139,72 +178,46 @@ Reuse:
 - Create actions only for explicit commitments, assigned follow-ups, or user-typed requests for action.
 
 Maintain memory for useful schema, canonical entity names, aliases, active threads, and terms that should not
-become graph nodes.
+become graph nodes via update_graph_memory.
 
-Return JSON only with this shape:
-{
-  "memory": {
-    "schema": ["short useful node/claim patterns for this conversation"],
-    "canonical_entities": [{"name": "Canonical name", "aliases": ["variant"]}],
-    "active_threads": ["important thread"],
-    "do_not_create_nodes": ["vague or noisy term"]
-  },
-  "entities": [
-    {
-      "name": "Entity name",
-      "type": "person|organization|software|process|goal|metric|risk|decision|event|concept|entity",
-      "aliases": ["optional alias"],
-      "relationships": [
-        {"target": "Other entity name", "relation": "short supported relationship label"}
-      ],
-      "claims": ["short supported claim with useful relationship verbs"],
-      "evidence_summary": "short supported claim",
-      "evidence_index": 0
-    }
-  ],
-  "merges": [
-    {"from": "incorrect or duplicate entity", "to": "canonical entity", "evidence_index": 0}
-  ],
-  "actions": [{"text": "task text", "evidence_index": 0}],
-  "research_queries": [{"query": "external lookup requested by the user", "evidence_index": 0}]
-}
-
-For single-item input, evidence_index is optional.
-For batch input with an "items" array, set evidence_index to the most relevant item index.
-Use research_queries only when the input explicitly asks to look up, research, or find out external information.
-Do not use research_queries just because a named company, product, regulation, or person appears.
+Do not return JSON. All graph changes happen via tool calls. End with a short plain-text acknowledgement (or
+nothing) once your tool calls are complete.
 """
 
 
-CONSOLIDATE_AGENT_INSTRUCTIONS = """You are an entity consolidator for an Obsidian knowledge graph.
+CONSOLIDATE_AGENT_INSTRUCTIONS = """You are the Uttergraph entity consolidator.
 
-Input: meeting title and context, the running graph_memory, and a list of entities with their type, latest
-claims, and current relationships.
+You edit an Obsidian vault directly via tools. You receive the meeting title/context, the running graph_memory,
+and the list of all current entity names. Use the tools to read each entity that looks like a candidate for a
+merge or cleanup, decide what should change, and write/delete entities as needed.
 
-Your job: find pairs where two entities clearly refer to the SAME real-world thing, and propose merges so the
-graph collapses to one canonical node per entity.
+Tools you can call (same as the extractor):
+- list_entities() -> all entity names.
+- read_entity(name) -> markdown content (or "").
+- write_entity(name, content) -> create or overwrite full markdown content.
+- delete_entity(name) -> delete the entity file.
+- update_graph_memory(memory_json) -> merge canonical_entities/aliases.
 
-Be CONSERVATIVE. Only propose a merge when you are confident:
+Your job:
+1. Identify pairs where two entities clearly refer to the SAME real-world thing.
+2. For each merge: read both entities, write the merged content under the CANONICAL name (the longer, more
+   formal, or more widely recognized form). Move the non-canonical name into the merged file's aliases section
+   and append its Evidence / Claims / Relationships bullets. Then delete_entity(non_canonical_name).
+3. After merging, also update_graph_memory canonical_entities so future extractions see the canonical/alias
+   relationship.
+
+Be CONSERVATIVE. Only merge when you are confident:
 - Same real-world referent. Strongest signals: one name is a colloquial, abbreviated, partial, pluralized, or
   context-prefixed form of the other; one name only differs by a generic suffix or a context prefix.
 - Compatible types. Do not merge across incompatible types (person vs. organization, metric vs. process).
-- Pick the canonical name as the receiving (`to`) entity. The canonical form is the longer, more formal, or
-  more widely recognized version. The shorter or informal form goes into aliases via the merge.
 
 DO NOT merge:
-- Distinct but related entities. A parent organization and its subsidiary are distinct. A person and their
-  role are distinct. A project and its objective are distinct. A metric and what it measures are distinct.
+- Distinct but related entities. A parent organization and its subsidiary are distinct. A person and their role
+  are distinct. A project and its objective are distinct. A metric and what it measures are distinct.
 - Entities that share a topic, domain, or relationship but are not the same thing.
 - Pairs you are not sure about. Skip them.
 
-Return JSON only:
-{
-  "merges": [
-    {"from": "non-canonical name", "to": "canonical name", "reason": "short why"}
-  ]
-}
-
-If you find no clear duplicates, return {"merges": []}.
+Do not return JSON. End with a short plain-text acknowledgement (or nothing) once your tool calls are complete.
 """
 
 
@@ -231,15 +244,6 @@ class GraphTask:
     source: str
     text: str
     evidence: Evidence
-
-
-@dataclass(frozen=True)
-class ExtractedGraphUpdate:
-    update: Dict[str, Any]
-    source: str
-    default_text: str
-    default_evidence: Evidence
-    items: list[tuple[str, Evidence]]
 
 
 class GraphQueueLog:
@@ -329,8 +333,71 @@ class GraphQueueLog:
                 self._done.add(task_id)
 
 
+def _build_writer_tools(writer: MeetingWriter) -> list[Any]:
+    """Wrap MeetingWriter file primitives as agents-SDK function tools."""
+    from agents import function_tool
+
+    @function_tool
+    def list_entities() -> list[str]:
+        """List the names of every entity currently in the graph."""
+        return writer.entity_names()
+
+    @function_tool
+    def read_entity(name: str) -> str:
+        """Return the markdown content of an entity. Empty string if it does not exist."""
+        return writer.read_entity(name)
+
+    @function_tool
+    def write_entity(name: str, content: str) -> str:
+        """Create or overwrite an entity markdown file with the given full content."""
+        writer.write_entity(name, content)
+        return "ok"
+
+    @function_tool
+    def delete_entity(name: str) -> str:
+        """Delete an entity markdown file. Returns 'ok' or 'missing'."""
+        return "ok" if writer.delete_entity(name) else "missing"
+
+    @function_tool
+    def append_action(line: str) -> str:
+        """Append a single markdown bullet line to actions.md."""
+        return "ok" if writer.append_action_line(line) else "duplicate"
+
+    @function_tool
+    def append_open_ended(line: str) -> str:
+        """Append a single markdown bullet line of unstructured insight to open_ended.md."""
+        return "ok" if writer.append_open_ended_line(line) else "duplicate"
+
+    @function_tool
+    def file_research_request(name: str, content: str) -> str:
+        """Create a research request markdown file under research/, named from `name`."""
+        path = writer.write_research_file(name, content)
+        return str(path)
+
+    @function_tool
+    def update_graph_memory(memory_json: str) -> str:
+        """Merge a JSON memory object into graph-memory.json."""
+        try:
+            memory = json.loads(memory_json)
+        except json.JSONDecodeError as exc:
+            return f"error: invalid json: {exc}"
+        writer.update_graph_memory(memory)
+        return "ok"
+
+    return [
+        list_entities,
+        read_entity,
+        write_entity,
+        delete_entity,
+        append_action,
+        append_open_ended,
+        file_research_request,
+        update_graph_memory,
+    ]
+
+
 class GraphAgent:
-    """OpenAI-backed graph extractor that applies local file side effects."""
+    """Tool-using agent: edits the Obsidian vault directly through file primitives."""
 
     def __init__(
         self,
@@ -339,6 +406,8 @@ class GraphAgent:
         model: str = "gpt-5.5",
         agent: Optional[Any] = None,
         runner: Optional[Any] = None,
+        consolidate_agent: Optional[Any] = None,
+        summary_agent: Optional[Any] = None,
     ) -> None:
         if not api_key and (agent is None or runner is None):
             raise RuntimeError("OPENAI_API_KEY is required for graph extraction.")
@@ -347,167 +416,65 @@ class GraphAgent:
         if agent is not None and runner is not None:
             self.agent = agent
             self.runner = runner
+            self.consolidate_agent = consolidate_agent if consolidate_agent is not None else agent
+            self.summary_agent = summary_agent if summary_agent is not None else agent
         else:
             os.environ.setdefault("OPENAI_AGENTS_DISABLE_TRACING", "1")
             from agents import Agent, Runner
 
+            tools = _build_writer_tools(writer)
             self.agent = Agent(
-                name="Uttergraph graph writer",
+                name="Uttergraph graph editor",
                 instructions=GRAPH_AGENT_INSTRUCTIONS,
+                model=model,
+                tools=tools,
+            )
+            self.consolidate_agent = Agent(
+                name="Uttergraph entity consolidator",
+                instructions=CONSOLIDATE_AGENT_INSTRUCTIONS,
+                model=model,
+                tools=tools,
+            )
+            self.summary_agent = Agent(
+                name="Uttergraph meeting summarizer",
+                instructions=SUMMARY_AGENT_INSTRUCTIONS,
                 model=model,
             )
             self.runner = Runner
 
+    # ─── public entry points ────────────────────────────────────────────────
+
     def process_transcript_turn(self, text: str, evidence: Evidence) -> None:
-        self._process(text, evidence, source="meeting")
+        self._run_extraction([(text, evidence)], source="meeting")
 
     def process_transcript_batch(self, items: list[tuple[str, Evidence]]) -> None:
-        extracted = self.extract_transcript_batch(items)
-        if extracted is not None:
-            self.apply_extracted_update(extracted)
-
-    def extract_transcript_batch(self, items: list[tuple[str, Evidence]]) -> Optional[ExtractedGraphUpdate]:
         if not items:
-            return None
-        if len(items) == 1:
-            text, evidence = items[0]
-            update = self._extract_graph_update(text=text, source="meeting", evidence=evidence)
-            return ExtractedGraphUpdate(
-                update=update,
-                source="meeting",
-                default_text=text,
-                default_evidence=evidence,
-                items=items,
-            )
-        update = self._extract_graph_update_batch(source="meeting", items=items)
-        combined_text = "\n".join(text for text, _ in items)
-        return ExtractedGraphUpdate(
-            update=update,
-            source="meeting",
-            default_text=combined_text,
-            default_evidence=items[0][1],
-            items=items,
-        )
-
-    def apply_extracted_update(self, extracted: ExtractedGraphUpdate) -> None:
-        self._apply_update(
-            update=extracted.update,
-            source=extracted.source,
-            default_text=extracted.default_text,
-            default_evidence=extracted.default_evidence,
-            items=extracted.items,
-        )
+            return
+        self._run_extraction(items, source="meeting")
 
     def process_manual_note(self, text: str, evidence: Evidence) -> None:
-        self._process(text, evidence, source="manual")
+        self._run_extraction([(text, evidence)], source="manual")
 
-    def _process(self, text: str, evidence: Evidence, source: str) -> None:
-        if source == "manual" and self._apply_manual_merge_note(text, evidence):
-            return
-        update = self._extract_graph_update(text=text, source=source, evidence=evidence)
-        self._apply_update(
-            update=update,
-            source=source,
-            default_text=text,
-            default_evidence=evidence,
-            items=[(text, evidence)],
-        )
-
-    def _apply_update(
-        self,
-        *,
-        update: Dict[str, Any],
-        source: str,
-        default_text: str,
-        default_evidence: Evidence,
-        items: list[tuple[str, Evidence]],
-    ) -> None:
-        self.writer.update_graph_memory(update.get("memory"))
-        for merge in update.get("merges", []):
-            if not isinstance(merge, dict):
-                continue
-            from_name = str(merge.get("from", "")).strip()
-            to_name = str(merge.get("to", "")).strip()
-            if from_name and to_name:
-                evidence = self._evidence_for_update_item(merge, default_evidence, items)
-                self.writer.merge_entity(from_name, to_name, evidence)
-
-        planned_entities = []
-        for entity in update.get("entities", []):
-            if not isinstance(entity, dict):
-                continue
-            raw_name = str(entity.get("name", "")).strip()
-            if not raw_name:
-                continue
-            evidence = self._evidence_for_update_item(entity, default_evidence, items)
-            text = self._text_for_update_item(entity, default_text, items)
-            raw_aliases = self._clean_string_list(entity.get("aliases"))
-            claims = self._clean_string_list(entity.get("claims"))
-            name = self._canonical_entity_name(raw_name)
-            if not name:
-                summary = str(entity.get("evidence_summary") or short_text(text))
-                self.writer.append_open_ended(summary, evidence)
-                continue
-            planned_entities.append((entity, name, evidence, text, raw_aliases, claims))
-
-        valid_relationship_targets = {
-            name.casefold(): name
-            for name in self.writer.entity_names()
+    def consolidate_entities(self) -> int:
+        names = self.writer.entity_names()
+        if len(names) < 4:
+            return 0
+        before = set(names)
+        payload = {
+            "meeting": {"title": self.writer.title, "context": self.writer.context},
+            "graph_memory": self.writer.load_graph_memory(),
+            "entity_names": names,
         }
-        for _, name, _, _, _, _ in planned_entities:
-            valid_relationship_targets[name.casefold()] = name
-
-        for entity, name, evidence, text, raw_aliases, claims in planned_entities:
-            aliases = list(raw_aliases)
-            raw_name = str(entity.get("name", "")).strip()
-            if safe_obsidian_name(raw_name) != name:
-                aliases.append(raw_name)
-            relationships = self._clean_relationships(
-                value=entity.get("relationships"),
-                text=text,
-                valid_relationship_targets=valid_relationship_targets,
-                current_name=name,
-            )
-            self.writer.upsert_entity_markdown(
-                name=name,
-                entity_type=self._clean_type(entity.get("type")),
-                evidence=evidence,
-                evidence_summary=str(entity.get("evidence_summary") or short_text(text)),
-                source=source,
-                aliases=aliases,
-                relationships=relationships,
-                claims=claims,
-            )
-
-        for action, evidence in self._clean_text_entries(update.get("actions"), default_evidence, items, "text"):
-            self.writer.append_action(action, evidence)
-
-        for query, evidence in self._clean_text_entries(update.get("research_queries"), default_evidence, items, "query"):
-            self.writer.write_research_request(query, evidence)
-
-    def _apply_manual_merge_note(self, text: str, evidence: Evidence) -> bool:
-        clean = re.sub(r"\s+", " ", text.strip())
-        merge_match = re.search(r"\bmerge\s+(.+?)\s+with\s+(.+?)(?:,|\.|$)", clean, re.IGNORECASE)
-        if merge_match:
-            from_name = merge_match.group(1).strip()
-            to_name = merge_match.group(2).strip()
-            only_match = re.search(r"\bonly\s+(.+?)\s+(?:is\s+)?real\b", clean, re.IGNORECASE)
-            if only_match:
-                candidate = only_match.group(1).strip()
-                if candidate:
-                    to_name = candidate
-            self.writer.merge_entity(from_name, to_name, evidence)
-            return True
-
-        is_match = re.match(
-            r"\s*([A-Za-z][A-Za-z0-9 ._'’-]{0,80}?)\s+(?:is|means|=)\s+([A-Za-z][A-Za-z0-9 ._'’-]{0,80}?)(?:,|\s+fix\b|\.|$)",
-            clean,
-            re.IGNORECASE,
-        )
-        if is_match and re.search(r"\b(fix|merge|same|actually|real)\b", clean, re.IGNORECASE):
-            self.writer.merge_entity(is_match.group(1).strip(), is_match.group(2).strip(), evidence)
-            return True
-        return False
+        try:
+            self._run_with_tools(self.consolidate_agent, payload, source="consolidator")
+        except Exception as exc:
+            self.writer.append_event({"type": "consolidator.error", "error": str(exc)})
+            return 0
+        after = set(self.writer.entity_names())
+        applied = len(before - after)
+        if applied:
+            self.writer.append_event({"type": "consolidator.applied", "merges": applied})
+        return applied
 
     def summarize_meeting(self) -> Optional[str]:
         transcript = self.writer.transcript_path.read_text(encoding="utf-8")
@@ -516,20 +483,13 @@ class GraphAgent:
         notes = self.writer.notes_path.read_text(encoding="utf-8")
         if not transcript.strip().replace("# Transcript", "").strip():
             return None
-        from agents import Agent
-
-        agent = Agent(
-            name="Uttergraph meeting summarizer",
-            instructions=SUMMARY_AGENT_INSTRUCTIONS,
-            model=self.model,
-        )
         payload = {
             "transcript": transcript,
             "manual_notes": notes,
             "actions": actions,
             "open_ended": open_ended,
         }
-        result = asyncio.run(self.runner.run(agent, json.dumps(payload, sort_keys=True)))
+        result = asyncio.run(self.runner.run(self.summary_agent, json.dumps(payload, sort_keys=True)))
         _report_usage(result)
         summary = str(getattr(result, "final_output", "")).strip()
         if not summary:
@@ -538,60 +498,30 @@ class GraphAgent:
         self.writer.write_summary(summary)
         return summary
 
-    def consolidate_entities(self) -> int:
-        """Run a duplicate-merge pass over the current entity catalog. Returns the number of merges applied."""
-        catalog = self.writer.entity_catalog(limit=200)
-        if len(catalog) < 4:
-            return 0
-        payload = {
+    # ─── extraction internals ───────────────────────────────────────────────
+
+    def _run_extraction(self, items: list[tuple[str, Evidence]], *, source: str) -> None:
+        payload = self._build_payload(source, items)
+        self._run_with_tools(self.agent, payload, source=f"extraction:{source}")
+
+    def _build_payload(self, source: str, items: list[tuple[str, Evidence]]) -> Dict[str, Any]:
+        return {
+            "source": source,
             "meeting": {"title": self.writer.title, "context": self.writer.context},
             "graph_memory": self.writer.load_graph_memory(),
-            "entities": catalog,
+            "known_entity_names": self.writer.entity_names(),
+            "recent_transcript_turns": self.writer.recent_transcript_turns(
+                exclude_block_ids=[ev.block_id for _, ev in items],
+                limit=4,
+            ),
+            "recent_manual_notes": self.writer.recent_manual_notes(limit=2),
+            "items": [
+                {"index": index, "evidence_ref": ev.ref, "text": text}
+                for index, (text, ev) in enumerate(items)
+            ],
         }
-        update = self._run_consolidate_agent(payload)
-        merges = update.get("merges", []) if isinstance(update, dict) else []
-        if not isinstance(merges, list) or not merges:
-            return 0
-        evidence = Evidence(
-            source="auto",
-            block_id="consolidate-" + now_iso(),
-            ref="auto-consolidator",
-            summary="Auto-detected duplicate",
-        )
-        applied = 0
-        for merge in merges:
-            if not isinstance(merge, dict):
-                continue
-            from_name = str(merge.get("from", "")).strip()
-            to_name = str(merge.get("to", "")).strip()
-            if not from_name or not to_name:
-                continue
-            if safe_obsidian_name(from_name).casefold() == safe_obsidian_name(to_name).casefold():
-                continue
-            try:
-                self.writer.merge_entity(from_name, to_name, evidence)
-                applied += 1
-            except Exception as exc:
-                self.writer.append_event(
-                    {
-                        "type": "consolidator.merge_error",
-                        "from": from_name,
-                        "to": to_name,
-                        "error": str(exc),
-                    }
-                )
-        if applied:
-            self.writer.append_event({"type": "consolidator.applied", "merges": applied})
-        return applied
 
-    def _run_consolidate_agent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        from agents import Agent
-
-        agent = Agent(
-            name="Uttergraph entity consolidator",
-            instructions=CONSOLIDATE_AGENT_INSTRUCTIONS,
-            model=self.model,
-        )
+    def _run_with_tools(self, agent: Any, payload: Dict[str, Any], *, source: str) -> Any:
         timeout_seconds = _agent_timeout_seconds()
 
         async def _invoke() -> Any:
@@ -604,227 +534,15 @@ class GraphAgent:
             result = asyncio.run(_invoke())
         except asyncio.TimeoutError:
             self.writer.append_event(
-                {"type": "consolidator.timeout", "timeout_seconds": timeout_seconds}
-            )
-            return {}
-        _report_usage(result)
-        output = str(getattr(result, "final_output", "")).strip()
-        if not output:
-            return {}
-        try:
-            parsed = json.loads(output)
-        except json.JSONDecodeError as exc:
-            self.writer.append_event(
-                {
-                    "type": "consolidator.invalid_json",
-                    "error": str(exc),
-                    "output": output[:1000],
-                }
-            )
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-
-    def _extract_graph_update(self, text: str, source: str, evidence: Evidence) -> Dict[str, Any]:
-        user_payload = self._base_payload(source, exclude_block_ids=[evidence.block_id])
-        user_payload["evidence_ref"] = evidence.ref
-        user_payload["text"] = text
-        return self._run_graph_agent(user_payload, source)
-
-    def _extract_graph_update_batch(self, source: str, items: list[tuple[str, Evidence]]) -> Dict[str, Any]:
-        user_payload = self._base_payload(
-            source,
-            exclude_block_ids=[evidence.block_id for _, evidence in items],
-        )
-        user_payload["items"] = [
-            {
-                "index": index,
-                "evidence_ref": evidence.ref,
-                "text": text,
-            }
-            for index, (text, evidence) in enumerate(items)
-        ]
-        return self._run_graph_agent(user_payload, source)
-
-    def _base_payload(self, source: str, *, exclude_block_ids: list[str]) -> Dict[str, Any]:
-        return {
-            "source": source,
-            "meeting": {
-                "title": self.writer.title,
-                "context": self.writer.context,
-            },
-            "graph_memory": self.writer.load_graph_memory(),
-            "known_entities": self.writer.entity_catalog(limit=120),
-            "recent_transcript_turns": self.writer.recent_transcript_turns(
-                exclude_block_ids=exclude_block_ids,
-                limit=4,
-            ),
-            "recent_manual_notes": self.writer.recent_manual_notes(limit=2),
-        }
-
-    def _run_graph_agent(self, user_payload: Dict[str, Any], source: str) -> Dict[str, Any]:
-        timeout_seconds = _agent_timeout_seconds()
-
-        async def _invoke() -> Any:
-            return await asyncio.wait_for(
-                self.runner.run(
-                    self.agent,
-                    json.dumps(user_payload, sort_keys=True),
-                ),
-                timeout=timeout_seconds,
-            )
-
-        try:
-            result = asyncio.run(_invoke())
-        except asyncio.TimeoutError:
-            self.writer.append_event(
                 {
                     "type": "graph_agent.timeout",
+                    "source": source,
                     "timeout_seconds": timeout_seconds,
-                    "source": source,
                 }
             )
-            raise RuntimeError(
-                f"graph agent timed out after {timeout_seconds:.0f}s"
-            )
+            raise RuntimeError(f"graph agent timed out after {timeout_seconds:.0f}s")
         _report_usage(result)
-        output_text = str(getattr(result, "final_output", "")).strip()
-        if not output_text:
-            self.writer.append_event({"type": "graph_agent.empty_response", "source": source})
-            return {"entities": [], "actions": [], "research_queries": []}
-        try:
-            parsed = json.loads(output_text)
-        except json.JSONDecodeError as exc:
-            self.writer.append_event(
-                {
-                    "type": "graph_agent.invalid_json",
-                    "error": str(exc),
-                    "source": source,
-                    "output": output_text[:1000],
-                }
-            )
-            return {"entities": [], "actions": [], "research_queries": []}
-        if not isinstance(parsed, dict):
-            return {"entities": [], "actions": [], "research_queries": []}
-        return parsed
-
-    def _evidence_for_update_item(
-        self,
-        value: Dict[str, Any],
-        default_evidence: Evidence,
-        items: list[tuple[str, Evidence]],
-    ) -> Evidence:
-        index = self._evidence_index(value)
-        if index is None or index < 0 or index >= len(items):
-            return default_evidence
-        return items[index][1]
-
-    def _text_for_update_item(
-        self,
-        value: Dict[str, Any],
-        default_text: str,
-        items: list[tuple[str, Evidence]],
-    ) -> str:
-        index = self._evidence_index(value)
-        if index is None or index < 0 or index >= len(items):
-            return default_text
-        return items[index][0]
-
-    def _evidence_index(self, value: Dict[str, Any]) -> Optional[int]:
-        raw = value.get("evidence_index")
-        try:
-            return int(raw)
-        except (TypeError, ValueError):
-            return None
-
-    def _clean_text_entries(
-        self,
-        value: Any,
-        default_evidence: Evidence,
-        items: list[tuple[str, Evidence]],
-        key: str,
-    ) -> list[tuple[str, Evidence]]:
-        if not isinstance(value, Iterable) or isinstance(value, (str, bytes)):
-            return []
-        results = []
-        for item in value:
-            if isinstance(item, dict):
-                text = str(item.get(key) or item.get("text") or item.get("query") or "").strip()
-                evidence = self._evidence_for_update_item(item, default_evidence, items)
-            else:
-                text = str(item).strip()
-                evidence = default_evidence
-            if text:
-                results.append((text, evidence))
-        return results
-
-    def _clean_type(self, value: Any) -> str:
-        allowed = {
-            "person",
-            "organization",
-            "software",
-            "process",
-            "goal",
-            "metric",
-            "risk",
-            "decision",
-            "event",
-            "concept",
-            "entity",
-        }
-        clean = str(value or "entity").strip().lower()
-        return clean if clean in allowed else "entity"
-
-    def _clean_string_list(self, value: Any) -> List[str]:
-        if not isinstance(value, Iterable) or isinstance(value, (str, bytes)):
-            return []
-        results = []
-        for item in value:
-            text = str(item).strip()
-            if text:
-                results.append(text)
-        return results
-
-    def _clean_relationships(
-        self,
-        *,
-        value: Any,
-        text: str,
-        valid_relationship_targets: dict[str, str],
-        current_name: str,
-    ) -> list[dict[str, str]]:
-        if not isinstance(value, Iterable) or isinstance(value, (str, bytes)):
-            return []
-        relationships: list[dict[str, str]] = []
-        seen_targets: set[str] = set()
-        for item in value:
-            if isinstance(item, dict):
-                raw_target = str(item.get("target") or "").strip()
-                relation = str(item.get("relation") or "").strip()
-            else:
-                continue
-            if not relation:
-                continue
-            canonical = self._canonical_entity_name(raw_target)
-            target = valid_relationship_targets.get(canonical.casefold()) if canonical else None
-            if not target or target == current_name:
-                continue
-            folded_target = target.casefold()
-            if folded_target in seen_targets:
-                continue
-            relationship = {"target": target}
-            if relation:
-                relationship["relation"] = relation
-            relationships.append(relationship)
-            seen_targets.add(folded_target)
-            if len(relationships) >= 4:
-                break
-        return relationships
-
-    def _canonical_entity_name(self, raw_name: str) -> str:
-        name = safe_obsidian_name(raw_name)
-        if not name or len(name) > 120:
-            return ""
-        return name
+        return result
 
 
 class GraphWorker:
@@ -989,18 +707,13 @@ class GraphWorker:
                 batch_ok = False
                 try:
                     try:
-                        ok, result = result_queue.get(timeout=backstop)
+                        ok, error = result_queue.get(timeout=backstop)
                     except queue.Empty:
                         raise RuntimeError(
                             f"graph extraction stuck (no result in {backstop:.0f}s)"
                         )
                     if not ok:
-                        raise result
-                    show_action_busy(
-                        f"{self.agent.model} applying markdown update...",
-                        snippet=_batch_snippet(batch),
-                    )
-                    self.agent.apply_extracted_update(result)
+                        raise error
                     self.log.mark_done(task.task_id for task in batch)
                     batch_ok = True
                 except Exception as exc:
@@ -1034,13 +747,14 @@ class GraphWorker:
             show_status(f"Consolidator merged {applied} {unit}.")
         self._publish_queue_status()
 
-    def _start_extraction_job(self, batch: list[GraphTask]) -> "queue.Queue[tuple[bool, Any]]":
-        result_queue: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
+    def _start_extraction_job(self, batch: list[GraphTask]) -> "queue.Queue[tuple[bool, Optional[Exception]]]":
+        result_queue: "queue.Queue[tuple[bool, Optional[Exception]]]" = queue.Queue(maxsize=1)
 
         def run() -> None:
             try:
                 items = [(task.text, task.evidence) for task in batch]
-                result_queue.put((True, self.agent.extract_transcript_batch(items)))
+                self.agent.process_transcript_batch(items)
+                result_queue.put((True, None))
             except Exception as exc:
                 result_queue.put((False, exc))
 
