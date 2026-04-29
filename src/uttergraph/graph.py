@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from .console import show_action_busy, show_graph_queue_status, show_status
+from .console import show_action_busy, show_action_tokens, show_graph_queue_status, show_status
 from .meeting import Evidence, MeetingWriter, now_iso, safe_obsidian_name, short_text
 
 
@@ -61,12 +61,34 @@ Connectedness (this is the most important rule):
     "Agency price comparison" -> "compares" -> "McKenzie"; -> "compares" -> "Accenture"
     "Q3 retention metric" -> "measures" -> "Onboarding flow"
 - For comparisons, deals, or transactions involving multiple parties, create a direct edge from the comparison /
-  decision / transaction node to EACH party, AND keep any organizer hub. Both layers are useful — do not skip the
-  direct edges in favor of the hub.
+  decision / transaction node to EACH party. Parties (acquirer, target, buyer, seller, competitor, vendor,
+  candidate) are first-class direct participants of that node and stay attached to it directly.
 - For corporate transactions, keep transaction structure and company structure distinct: acquirer -> transaction,
   transaction -> acquired company, holding company -> brand/subsidiary, brand/subsidiary -> transaction.
+- Whenever a parent organization and one of its subsidiaries, brands, divisions, or business units are both
+  named in the conversation, always emit the parent->subsidiary relationship in the same update (verbs like
+  "owns", "is parent of", "operates"). Never leave them as disconnected nodes.
 - When the conversation asks what should be maximized or measured, create an Objectives or Success criteria hub
   and connect revenue, cost, risk, timeline, and other value levers to it.
+
+Simplicity (avoid redundant edges):
+- Hubs absorb redundancy. When you create an organizer hub (Objectives, Success criteria, Value levers,
+  Constraints, Risks, Options, Open questions) for a parent topic, attach each child ONLY to the hub, and attach
+  the hub ONCE to the parent. Do not also wire each child directly to the parent. The hub's job is to keep the
+  parent from sprouting many low-level edges.
+- Prefer the shortest single path between any two related entities. If A -> hub -> B already exists, do not also
+  add A -> B. If an existing chain of edges already explains how two entities are connected, do not add a
+  shortcut edge that duplicates it.
+- Each entity connects upward to its NEAREST conceptual parent only. Do not duplicate edges to grandparents or
+  earlier ancestors when the chain through the immediate parent already conveys that.
+- The "parties of a transaction / comparison" rule above is the only exception: those parties are direct
+  first-class participants and stay attached to the transaction node, not behind a hub.
+- Hub routing: when you create or re-emit a node that conceptually belongs to an existing hub category (an
+  objective, a success criterion, a value lever, a constraint, a risk, an option, an open question, a metric,
+  a candidate, a research query), attach it via the corresponding hub if that hub already exists in
+  known_entities or earlier in this update. Do not bypass the hub by attaching the node directly to the parent
+  topic. If multiple same-category candidates appear and no hub exists yet, create the hub first and route them
+  all through it. The hub is the only direct child of the parent for that category.
 
 Cross-batch / cross-turn connections:
 - Treat known_entities as live nodes with the type, claims, and relationships shown. When a NEW entity in this
@@ -90,9 +112,30 @@ Edges:
   "is candidate for", "reports to", "measures".
 - Relationships must be structured objects with both target and relation; never return bare relationship strings.
 
+Naming:
+- Use the canonical formal name of the real-world entity. Colloquial, abbreviated, partial, pluralized, or
+  pronoun-style references to the same entity are aliases of the same node, not separate nodes. When
+  known_entities, graph_memory, or the conversation tells you the formal name, emit the formal name and add the
+  shortened or informal form to aliases. Never emit two nodes whose names differ only by a common suffix or
+  prefix (e.g., a parent term and that same parent term plus a generic descriptor like "Inc", "Ltd", "Group",
+  "Co", "Corp", "Airlines", "Bank", "Holdings", "Software", "Platform", "Team").
+- Do not embed parent context (project, deal, transaction, topic, organization, period, geography) in the entity
+  name. The relationship to that parent should encode the context, not the name itself. Replace
+  "<Parent> <noun>" with "<noun>" plus an outgoing relationship to the parent. Replace "<Period> <metric>" with
+  "<metric>" plus a relationship to the period (or annotate via a claim). Generic, reusable names with explicit
+  edges always beat compound names that bake the context in.
+- Do not redundantly state the entity type in the name. Use "Risks" instead of "Project risks", "Synergies"
+  instead of "Merger synergies", "Objectives" instead of "Q3 objectives". The relationship carries the parent.
+- Hub names must stay generic. Always prefer the bare hub label ("Objectives", "Success criteria", "Value
+  levers", "Risks", "Open questions") plus an outgoing relationship to the deal / project / topic over a
+  compound name that embeds the parent.
+
 Reuse:
 - Before creating an entity, use graph memory and known_entities to decide if it is an alias, duplicate, metric
-  variant, or narrower wording of an existing node. If yes, emit it under the canonical name with the alias added.
+  variant, narrower wording, or context-prefixed form of an existing node. If yes, emit it under the canonical
+  name with the alias added.
+- If a candidate name only differs from a known entity by a context prefix, a generic suffix, a casing change,
+  or punctuation, treat it as the same node and emit a relationship from it to the parent (if applicable).
 - Create actions only for explicit commitments, assigned follow-ups, or user-typed requests for action.
 
 Maintain memory for useful schema, canonical entity names, aliases, active threads, and terms that should not
@@ -130,6 +173,38 @@ For single-item input, evidence_index is optional.
 For batch input with an "items" array, set evidence_index to the most relevant item index.
 Use research_queries only when the input explicitly asks to look up, research, or find out external information.
 Do not use research_queries just because a named company, product, regulation, or person appears.
+"""
+
+
+CONSOLIDATE_AGENT_INSTRUCTIONS = """You are an entity consolidator for an Obsidian knowledge graph.
+
+Input: meeting title and context, the running graph_memory, and a list of entities with their type, latest
+claims, and current relationships.
+
+Your job: find pairs where two entities clearly refer to the SAME real-world thing, and propose merges so the
+graph collapses to one canonical node per entity.
+
+Be CONSERVATIVE. Only propose a merge when you are confident:
+- Same real-world referent. Strongest signals: one name is a colloquial, abbreviated, partial, pluralized, or
+  context-prefixed form of the other; one name only differs by a generic suffix or a context prefix.
+- Compatible types. Do not merge across incompatible types (person vs. organization, metric vs. process).
+- Pick the canonical name as the receiving (`to`) entity. The canonical form is the longer, more formal, or
+  more widely recognized version. The shorter or informal form goes into aliases via the merge.
+
+DO NOT merge:
+- Distinct but related entities. A parent organization and its subsidiary are distinct. A person and their
+  role are distinct. A project and its objective are distinct. A metric and what it measures are distinct.
+- Entities that share a topic, domain, or relationship but are not the same thing.
+- Pairs you are not sure about. Skip them.
+
+Return JSON only:
+{
+  "merges": [
+    {"from": "non-canonical name", "to": "canonical name", "reason": "short why"}
+  ]
+}
+
+If you find no clear duplicates, return {"merges": []}.
 """
 
 
@@ -455,12 +530,99 @@ class GraphAgent:
             "open_ended": open_ended,
         }
         result = asyncio.run(self.runner.run(agent, json.dumps(payload, sort_keys=True)))
+        _report_usage(result)
         summary = str(getattr(result, "final_output", "")).strip()
         if not summary:
             self.writer.append_event({"type": "summary.empty_response"})
             return None
         self.writer.write_summary(summary)
         return summary
+
+    def consolidate_entities(self) -> int:
+        """Run a duplicate-merge pass over the current entity catalog. Returns the number of merges applied."""
+        catalog = self.writer.entity_catalog(limit=200)
+        if len(catalog) < 4:
+            return 0
+        payload = {
+            "meeting": {"title": self.writer.title, "context": self.writer.context},
+            "graph_memory": self.writer.load_graph_memory(),
+            "entities": catalog,
+        }
+        update = self._run_consolidate_agent(payload)
+        merges = update.get("merges", []) if isinstance(update, dict) else []
+        if not isinstance(merges, list) or not merges:
+            return 0
+        evidence = Evidence(
+            source="auto",
+            block_id="consolidate-" + now_iso(),
+            ref="auto-consolidator",
+            summary="Auto-detected duplicate",
+        )
+        applied = 0
+        for merge in merges:
+            if not isinstance(merge, dict):
+                continue
+            from_name = str(merge.get("from", "")).strip()
+            to_name = str(merge.get("to", "")).strip()
+            if not from_name or not to_name:
+                continue
+            if safe_obsidian_name(from_name).casefold() == safe_obsidian_name(to_name).casefold():
+                continue
+            try:
+                self.writer.merge_entity(from_name, to_name, evidence)
+                applied += 1
+            except Exception as exc:
+                self.writer.append_event(
+                    {
+                        "type": "consolidator.merge_error",
+                        "from": from_name,
+                        "to": to_name,
+                        "error": str(exc),
+                    }
+                )
+        if applied:
+            self.writer.append_event({"type": "consolidator.applied", "merges": applied})
+        return applied
+
+    def _run_consolidate_agent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        from agents import Agent
+
+        agent = Agent(
+            name="Uttergraph entity consolidator",
+            instructions=CONSOLIDATE_AGENT_INSTRUCTIONS,
+            model=self.model,
+        )
+        timeout_seconds = _agent_timeout_seconds()
+
+        async def _invoke() -> Any:
+            return await asyncio.wait_for(
+                self.runner.run(agent, json.dumps(payload, sort_keys=True)),
+                timeout=timeout_seconds,
+            )
+
+        try:
+            result = asyncio.run(_invoke())
+        except asyncio.TimeoutError:
+            self.writer.append_event(
+                {"type": "consolidator.timeout", "timeout_seconds": timeout_seconds}
+            )
+            return {}
+        _report_usage(result)
+        output = str(getattr(result, "final_output", "")).strip()
+        if not output:
+            return {}
+        try:
+            parsed = json.loads(output)
+        except json.JSONDecodeError as exc:
+            self.writer.append_event(
+                {
+                    "type": "consolidator.invalid_json",
+                    "error": str(exc),
+                    "output": output[:1000],
+                }
+            )
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
 
     def _extract_graph_update(self, text: str, source: str, evidence: Evidence) -> Dict[str, Any]:
         user_payload = self._base_payload(source, exclude_block_ids=[evidence.block_id])
@@ -491,7 +653,7 @@ class GraphAgent:
                 "context": self.writer.context,
             },
             "graph_memory": self.writer.load_graph_memory(),
-            "known_entities": self.writer.entity_catalog(limit=40),
+            "known_entities": self.writer.entity_catalog(limit=120),
             "recent_transcript_turns": self.writer.recent_transcript_turns(
                 exclude_block_ids=exclude_block_ids,
                 limit=4,
@@ -500,12 +662,31 @@ class GraphAgent:
         }
 
     def _run_graph_agent(self, user_payload: Dict[str, Any], source: str) -> Dict[str, Any]:
-        result = asyncio.run(
-            self.runner.run(
-                self.agent,
-                json.dumps(user_payload, sort_keys=True),
+        timeout_seconds = _agent_timeout_seconds()
+
+        async def _invoke() -> Any:
+            return await asyncio.wait_for(
+                self.runner.run(
+                    self.agent,
+                    json.dumps(user_payload, sort_keys=True),
+                ),
+                timeout=timeout_seconds,
             )
-        )
+
+        try:
+            result = asyncio.run(_invoke())
+        except asyncio.TimeoutError:
+            self.writer.append_event(
+                {
+                    "type": "graph_agent.timeout",
+                    "timeout_seconds": timeout_seconds,
+                    "source": source,
+                }
+            )
+            raise RuntimeError(
+                f"graph agent timed out after {timeout_seconds:.0f}s"
+            )
+        _report_usage(result)
         output_text = str(getattr(result, "final_output", "")).strip()
         if not output_text:
             self.writer.append_event({"type": "graph_agent.empty_response", "source": source})
@@ -660,6 +841,8 @@ class GraphWorker:
         self._started = False
         self._started_at = 0.0
         self._max_parallel_extractions = _graph_parallelism()
+        self._tasks_since_consolidate = 0
+        self._consolidate_interval = _consolidate_interval()
 
     def start(self) -> None:
         self._started = True
@@ -786,31 +969,70 @@ class GraphWorker:
 
     def _process_meeting_batches(self, first: GraphTask) -> None:
         batches = self._collect_parallel_meeting_batches(first)
+        successful_tasks = 0
         try:
+            snippet_all = _batches_snippet(batches)
             if len(batches) > 1:
                 show_action_busy(
-                    f"{self.agent.model} extracting {len(batches)} transcript batches in parallel..."
+                    f"{self.agent.model} extracting {len(batches)} transcript batches in parallel...",
+                    snippet=snippet_all,
                 )
             else:
-                show_action_busy(f"{self.agent.model} editing markdown from transcript batch...")
+                show_action_busy(
+                    f"{self.agent.model} editing markdown from transcript batch...",
+                    snippet=snippet_all,
+                )
             self._publish_queue_status()
             jobs = [(batch, self._start_extraction_job(batch)) for batch in batches]
+            backstop = _agent_timeout_seconds() + 60.0
             for batch, result_queue in jobs:
+                batch_ok = False
                 try:
-                    ok, result = result_queue.get()
+                    try:
+                        ok, result = result_queue.get(timeout=backstop)
+                    except queue.Empty:
+                        raise RuntimeError(
+                            f"graph extraction stuck (no result in {backstop:.0f}s)"
+                        )
                     if not ok:
                         raise result
-                    show_action_busy(f"{self.agent.model} applying markdown update...")
+                    show_action_busy(
+                        f"{self.agent.model} applying markdown update...",
+                        snippet=_batch_snippet(batch),
+                    )
                     self.agent.apply_extracted_update(result)
                     self.log.mark_done(task.task_id for task in batch)
+                    batch_ok = True
                 except Exception as exc:
                     self._append_batch_error(batch, exc)
                 finally:
                     for _ in batch:
                         self._queue.task_done()
                     self._publish_queue_status()
+                if batch_ok:
+                    successful_tasks += len(batch)
         finally:
+            if successful_tasks > 0:
+                self._maybe_consolidate(successful_tasks)
             self._update_idle_busy_state()
+
+    def _maybe_consolidate(self, completed_tasks: int) -> None:
+        if self._consolidate_interval <= 0 or completed_tasks <= 0:
+            return
+        self._tasks_since_consolidate += completed_tasks
+        if self._tasks_since_consolidate < self._consolidate_interval:
+            return
+        self._tasks_since_consolidate = 0
+        try:
+            show_action_busy(f"{self.agent.model} reviewing graph for duplicates...")
+            applied = self.agent.consolidate_entities()
+        except Exception as exc:
+            self.writer.append_event({"type": "consolidator.error", "error": str(exc)})
+            return
+        if applied:
+            unit = "duplicate" if applied == 1 else "duplicates"
+            show_status(f"Consolidator merged {applied} {unit}.")
+        self._publish_queue_status()
 
     def _start_extraction_job(self, batch: list[GraphTask]) -> "queue.Queue[tuple[bool, Any]]":
         result_queue: "queue.Queue[tuple[bool, Any]]" = queue.Queue(maxsize=1)
@@ -841,7 +1063,10 @@ class GraphWorker:
     def _process_task(self, task: GraphTask) -> None:
         try:
             kind = "transcript" if task.source == "meeting" else "manual note"
-            show_action_busy(f"{self.agent.model} editing markdown from {kind}...")
+            show_action_busy(
+                f"{self.agent.model} editing markdown from {kind}...",
+                snippet=task.text,
+            )
             self._publish_queue_status()
             if task.source == "meeting":
                 self.agent.process_transcript_turn(task.text, task.evidence)
@@ -906,9 +1131,48 @@ def _evidence_from_dict(value: Any) -> Evidence:
 
 
 def _graph_parallelism() -> int:
-    raw_value = os.environ.get("UTTERGRAPH_GRAPH_PARALLELISM", "2")
+    """Default to serial extraction so each batch sees the entities applied by the previous one."""
+    raw_value = os.environ.get("UTTERGRAPH_GRAPH_PARALLELISM", "1")
     try:
         value = int(raw_value)
     except (TypeError, ValueError):
-        return 2
+        return 1
     return max(1, min(4, value))
+
+
+def _agent_timeout_seconds() -> float:
+    raw_value = os.environ.get("UTTERGRAPH_GRAPH_TIMEOUT", "90")
+    try:
+        value = float(raw_value)
+    except (TypeError, ValueError):
+        return 90.0
+    return max(10.0, value)
+
+
+def _report_usage(result: Any) -> None:
+    try:
+        usage = result.context_wrapper.usage
+        input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+    except (AttributeError, TypeError, ValueError):
+        return
+    if not input_tokens and not output_tokens:
+        return
+    show_action_tokens({"input": input_tokens, "output": output_tokens})
+
+
+def _batch_snippet(batch: list["GraphTask"]) -> str:
+    return " · ".join(task.text.strip() for task in batch if task.text.strip())
+
+
+def _batches_snippet(batches: list[list["GraphTask"]]) -> str:
+    return " · ".join(_batch_snippet(batch) for batch in batches if _batch_snippet(batch))
+
+
+def _consolidate_interval() -> int:
+    """How many successful task updates between auto-consolidation passes. 0 disables."""
+    raw_value = os.environ.get("UTTERGRAPH_CONSOLIDATE_INTERVAL", "5")
+    try:
+        return max(0, int(raw_value))
+    except (TypeError, ValueError):
+        return 5

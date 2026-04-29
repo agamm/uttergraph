@@ -11,7 +11,7 @@ pre-TUI setup phase.
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle avoided at runtime
     from .tui import MeetingApp
@@ -58,9 +58,14 @@ def show_action(message: str) -> None:
     say("[Action] " + message)
 
 
-def show_action_busy(message: Optional[str]) -> None:
-    """Set or clear the spinner caption."""
-    _route("set_busy", message)
+def show_action_busy(message: Optional[str], snippet: Optional[str] = None) -> None:
+    """Set or clear the spinner caption. ``snippet`` is shown under the caption to surface what's being processed."""
+    _route("set_busy", message, snippet)
+
+
+def show_action_tokens(tokens: Optional[Dict[str, int]]) -> None:
+    """Update the LLM token counts shown alongside the active busy caption."""
+    _route("set_busy_tokens", tokens)
 
 
 def show_status(message: str) -> None:

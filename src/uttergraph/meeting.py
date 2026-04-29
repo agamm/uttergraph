@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -30,6 +31,15 @@ class Evidence:
 
 def now_iso() -> str:
     return datetime.now().strftime(EVENT_TIME_FORMAT)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Write text to *path* atomically so concurrent readers never see partial content."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 
 
 def slugify(value: str, fallback: str = "meeting") -> str:
@@ -204,9 +214,9 @@ class MeetingWriter:
     def _save_state(self) -> None:
         with self._lock:
             self._state["updated_at"] = now_iso()
-            self.state_path.write_text(
+            _atomic_write_text(
+                self.state_path,
                 json.dumps(self._state, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
             )
 
     def _next_counter(self, name: str) -> int:
@@ -246,7 +256,7 @@ class MeetingWriter:
             return []
         return sorted(path.stem for path in self.entities_dir.glob("*.md"))
 
-    def entity_catalog(self, limit: int = 40) -> List[Dict[str, Any]]:
+    def entity_catalog(self, limit: int = 120) -> List[Dict[str, Any]]:
         """Return enriched entity metadata for grounding the next extraction.
 
         Each entry: {name, type, claims (latest 2), relationships (latest 4)}.
@@ -325,7 +335,10 @@ class MeetingWriter:
                 memory.get("canonical_entities"),
                 limit=80,
             )
-            self.graph_memory_path.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            _atomic_write_text(
+                self.graph_memory_path,
+                json.dumps(current, indent=2, sort_keys=True) + "\n",
+            )
             self.append_event({"type": "graph_memory.updated", "path": str(self.graph_memory_path)})
 
     def record_status(self, status: str, detail: str = "") -> None:
@@ -437,7 +450,7 @@ class MeetingWriter:
             clean_content = content.strip()
             if not clean_content:
                 return
-            self.summary_path.write_text("# Summary\n\n" + clean_content + "\n", encoding="utf-8")
+            _atomic_write_text(self.summary_path, "# Summary\n\n" + clean_content + "\n")
             self.append_event({"type": "summary_written", "path": str(self.summary_path)})
 
     def write_research_request(self, query: str, evidence: Evidence) -> Path:
@@ -454,7 +467,7 @@ class MeetingWriter:
                 "No external facts have been fetched yet.\n"
             )
             if not path.exists():
-                path.write_text(content, encoding="utf-8")
+                _atomic_write_text(path, content)
                 show_status("Queued web research: " + short_text(query, limit=90))
             self.append_event(
                 {
@@ -512,7 +525,7 @@ class MeetingWriter:
                         content = self._append_to_section(content, "## Relationships", line)
                         changed = True
                 if changed:
-                    path.write_text(content, encoding="utf-8")
+                    _atomic_write_text(path, content)
                     show_action("Updated entity [[" + clean_name + "]]")
             else:
                 alias_block = "[]"
@@ -524,7 +537,8 @@ class MeetingWriter:
                 claim_block = ""
                 if claim_lines:
                     claim_block = "\n".join(claim_lines) + "\n"
-                path.write_text(
+                _atomic_write_text(
+                    path,
                     "---\n"
                     f"type: {entity_type}\n"
                     f"source: {source}\n"
@@ -538,7 +552,6 @@ class MeetingWriter:
                     f"{claim_block}\n"
                     "## Relationships\n\n"
                     f"{rel_block}",
-                    encoding="utf-8",
                 )
                 show_action("Created entity [[" + clean_name + "]]")
 
@@ -621,7 +634,7 @@ class MeetingWriter:
         content = path.read_text(encoding="utf-8")
         updated = content.replace(old, new)
         if updated != content:
-            path.write_text(updated, encoding="utf-8")
+            _atomic_write_text(path, updated)
 
     def _append_aliases(self, content: str, aliases: Iterable[str]) -> str:
         clean_aliases = [safe_obsidian_name(alias) for alias in aliases if alias.strip()]

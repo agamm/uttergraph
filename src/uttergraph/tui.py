@@ -15,7 +15,7 @@ import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from rich.markdown import Markdown
 from rich.text import Text
@@ -31,6 +31,25 @@ _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇"
 
 def _spinner_frame() -> str:
     return _SPINNER_FRAMES[int(time.monotonic() * 12) % len(_SPINNER_FRAMES)]
+
+
+def _format_token_count(value: int) -> str:
+    if value < 1000:
+        return str(value)
+    return f"{value / 1000:.1f}k"
+
+
+def _format_tokens(tokens: Dict[str, int]) -> str:
+    input_tokens = tokens.get("input")
+    output_tokens = tokens.get("output")
+    if input_tokens is not None and output_tokens is not None:
+        return f"in {_format_token_count(input_tokens)} / out {_format_token_count(output_tokens)} tok"
+    total = tokens.get("total")
+    if total is None and input_tokens is not None and output_tokens is not None:
+        total = input_tokens + output_tokens
+    if total is not None:
+        return f"{_format_token_count(total)} tok"
+    return ""
 
 
 def _sliding_window(value: str, limit: int = 320) -> str:
@@ -171,6 +190,8 @@ class MeetingApp(App):
         self._status_events: deque[str] = deque(maxlen=3)
         self._busy_caption: Optional[str] = None
         self._busy_started_at: Optional[float] = None
+        self._busy_snippet: Optional[str] = None
+        self._busy_tokens: Optional[Dict[str, int]] = None
         self._summary_text: str = ""
         self._exit_reason: Optional[str] = None
 
@@ -266,9 +287,17 @@ class MeetingApp(App):
             text.append(self._busy_caption, style="yellow")
             if self._busy_started_at is not None:
                 elapsed = int(time.monotonic() - self._busy_started_at)
-                if elapsed >= 2:
+                if elapsed >= 1:
                     text.append(f"  {elapsed}s", style="dim")
+            if self._busy_tokens:
+                formatted = _format_tokens(self._busy_tokens)
+                if formatted:
+                    text.append(f"  · {formatted}", style="dim")
             lines += 1
+            if self._busy_snippet:
+                text.append("\n  └ ", style="dim")
+                text.append(_sliding_window(self._busy_snippet, limit=160), style="dim cyan")
+                lines += 1
         if self._graph_queue_pending:
             text.append("\n")
             unit = "update" if self._graph_queue_pending == 1 else "updates"
@@ -354,14 +383,25 @@ class MeetingApp(App):
             self._status_events.append(value)
             self._render_pipeline()
 
-    def set_busy(self, caption: Optional[str]) -> None:
+    def set_busy(self, caption: Optional[str], snippet: Optional[str] = None) -> None:
         if caption:
             if caption != self._busy_caption:
                 self._busy_started_at = time.monotonic()
+                self._busy_tokens = None
             self._busy_caption = caption
+            cleaned = (snippet or "").strip()
+            self._busy_snippet = cleaned or None
         else:
             self._busy_caption = None
             self._busy_started_at = None
+            self._busy_snippet = None
+            self._busy_tokens = None
+        self._render_pipeline()
+
+    def set_busy_tokens(self, tokens: Optional[Dict[str, int]]) -> None:
+        if not self._busy_caption:
+            return
+        self._busy_tokens = tokens or None
         self._render_pipeline()
 
     def set_graph_queue(self, pending: int) -> None:
