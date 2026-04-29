@@ -246,6 +246,55 @@ class MeetingWriter:
             return []
         return sorted(path.stem for path in self.entities_dir.glob("*.md"))
 
+    def entity_catalog(self, limit: int = 40) -> List[Dict[str, Any]]:
+        """Return enriched entity metadata for grounding the next extraction.
+
+        Each entry: {name, type, claims (latest 2), relationships (latest 4)}.
+        Sorted by file mtime descending (most recently touched first), capped.
+        """
+        if not self.entities_dir.exists():
+            return []
+        paths = sorted(
+            self.entities_dir.glob("*.md"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )[:limit]
+        catalog: List[Dict[str, Any]] = []
+        for path in paths:
+            try:
+                content = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            entry = _parse_entity_markdown(name=path.stem, content=content)
+            if entry is not None:
+                catalog.append(entry)
+        return catalog
+
+    def recent_transcript_turns(
+        self,
+        *,
+        exclude_block_ids: Optional[Iterable[str]] = None,
+        limit: int = 4,
+    ) -> List[Dict[str, str]]:
+        """Last N transcript turns from events log, excluding the given block_ids."""
+        excluded = {str(value) for value in (exclude_block_ids or [])}
+        return _read_recent_events(
+            path=self.events_path,
+            event_type="write_transcript_turn",
+            keys=("speaker", "text", "block_id"),
+            exclude_block_ids=excluded,
+            limit=limit,
+        )
+
+    def recent_manual_notes(self, *, limit: int = 2) -> List[Dict[str, str]]:
+        return _read_recent_events(
+            path=self.events_path,
+            event_type="write_manual_note",
+            keys=("text", "block_id"),
+            exclude_block_ids=set(),
+            limit=limit,
+        )
+
     def load_graph_memory(self) -> Dict[str, Any]:
         if not self.graph_memory_path.exists():
             return _empty_graph_memory()
@@ -769,6 +818,79 @@ def _empty_graph_memory() -> Dict[str, Any]:
         "active_threads": [],
         "do_not_create_nodes": [],
     }
+
+
+def _parse_entity_markdown(*, name: str, content: str) -> Optional[Dict[str, Any]]:
+    type_match = re.search(r"^type:\s*(.+?)\s*$", content, flags=re.MULTILINE)
+    entity_type = type_match.group(1).strip() if type_match else "entity"
+    claims = _extract_section_bullets(content, "## Claims", limit=2, strip_evidence=True)
+    relationships = _extract_section_bullets(content, "## Relationships", limit=4, strip_evidence=True)
+    entry: Dict[str, Any] = {"name": name, "type": entity_type}
+    if claims:
+        entry["claims"] = claims
+    if relationships:
+        entry["relationships"] = relationships
+    return entry
+
+
+def _extract_section_bullets(content: str, heading: str, *, limit: int, strip_evidence: bool) -> List[str]:
+    if heading not in content:
+        return []
+    start = content.index(heading) + len(heading)
+    next_heading = content.find("\n## ", start)
+    section = content[start:] if next_heading == -1 else content[start:next_heading]
+    results: List[str] = []
+    for line in section.splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith("- "):
+            continue
+        bullet = stripped[2:].strip()
+        if strip_evidence:
+            evidence_index = bullet.rfind(". Evidence:")
+            if evidence_index != -1:
+                bullet = bullet[:evidence_index].strip()
+        if bullet:
+            results.append(bullet)
+            if len(results) >= limit:
+                break
+    return results
+
+
+def _read_recent_events(
+    *,
+    path: Path,
+    event_type: str,
+    keys: Iterable[str],
+    exclude_block_ids: set,
+    limit: int,
+) -> List[Dict[str, str]]:
+    if not path.exists() or limit <= 0:
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    keys_tuple = tuple(keys)
+    results: List[Dict[str, str]] = []
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != event_type:
+            continue
+        block_id = str(event.get("block_id") or "")
+        if block_id in exclude_block_ids:
+            continue
+        entry = {key: str(event.get(key) or "") for key in keys_tuple}
+        results.append(entry)
+        if len(results) >= limit:
+            break
+    results.reverse()
+    return results
 
 
 def _merge_text_list(existing: Any, incoming: Any, limit: int) -> List[str]:

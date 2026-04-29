@@ -19,8 +19,23 @@ GRAPH_AGENT_INSTRUCTIONS = """You are the Uttergraph meeting graph writer.
 
 Write a sparse but well-connected Obsidian graph from the provided transcript turn or manual note.
 
+Inputs you receive:
+- meeting.title and meeting.context: the user-provided framing for this conversation. Read them first; they tell
+  you what kind of meeting it is (sales call, case interview, brainstorm, investment committee, etc.) and who the
+  participants are. Use them to disambiguate references and to pick edge labels that fit the domain.
+- graph_memory: the running schema, canonical entity names, active threads, and terms that should not become
+  nodes for this conversation.
+- known_entities: existing graph nodes with their type, latest claims, and current relationships. Treat these as
+  live nodes you can reference. Use them to (a) decide if a candidate is a duplicate or alias, (b) connect new
+  entities back to existing ones, and (c) update an existing entity with a new claim or relationship instead of
+  creating a near-duplicate.
+- recent_transcript_turns: the 2-4 transcript turns immediately before the current item(s). Use them only to
+  resolve antecedents like "they", "this project", "the deal" — do not extract new entities from them.
+- recent_manual_notes: the user's most recent manual corrections / hints. Always honor them.
+- text or items: the actual passage to extract graph changes from.
+
 Grounding:
-- Use only the provided input, graph memory, and known entities. Do not add outside facts.
+- Use only the provided input, recent context, graph memory, and known entities. Do not add outside facts.
 - The transcript may contain multiple speakers and noisy fragments from one room microphone.
 - Do not infer speaker identity from pronouns, greetings, fillers, or isolated words.
 - For batch input, read adjacent items as one contiguous passage. Reconstruct sentence fragments before extracting
@@ -54,15 +69,16 @@ Connectedness (this is the most important rule):
   and connect revenue, cost, risk, timeline, and other value levers to it.
 
 Cross-batch / cross-turn connections:
-- known_entities lists entities that already exist in the graph. Treat them as live nodes. When a NEW entity in
-  this update is conversationally tied to an EXISTING entity (same project, same deal, same person, same risk),
-  emit a relationship to that existing entity. Do not leave the new entity floating because it was created in
-  this turn while its anchor was created in a prior turn.
+- Treat known_entities as live nodes with the type, claims, and relationships shown. When a NEW entity in this
+  update is conversationally tied to an EXISTING one (same project, same deal, same person, same risk, same
+  meeting subject), emit a relationship targeting that existing entity by its exact name. Do not leave the new
+  entity floating just because its anchor was created in a prior turn.
+- When the current passage adds a new fact about an existing entity but no new entity is needed, re-emit that
+  existing entity with only the new claim or relationship. The graph writer merges it into the existing markdown.
 - When extracting from a batch, treat the whole passage as one context. Use entities created earlier in the same
   batch as connection targets for entities created later in the batch.
-- If a transcript turn is about an entity that already exists (no new entity to add) but adds a new claim or a
-  new relationship to it, re-emit that existing entity with only the new claim and relationship. The graph
-  writer will merge it into the existing markdown.
+- Use recent_transcript_turns to resolve pronouns ("they", "it", "the deal", "this") to a specific known entity.
+  If the antecedent is unclear, leave the reference unattached rather than guessing.
 
 Edges:
 - Prefer claims and typed relationships over co-mentions. Never use "mentioned with" unless there is no stronger
@@ -447,30 +463,41 @@ class GraphAgent:
         return summary
 
     def _extract_graph_update(self, text: str, source: str, evidence: Evidence) -> Dict[str, Any]:
-        user_payload = {
-            "source": source,
-            "evidence_ref": evidence.ref,
-            "graph_memory": self.writer.load_graph_memory(),
-            "known_entities": self.writer.entity_names(),
-            "text": text,
-        }
+        user_payload = self._base_payload(source, exclude_block_ids=[evidence.block_id])
+        user_payload["evidence_ref"] = evidence.ref
+        user_payload["text"] = text
         return self._run_graph_agent(user_payload, source)
 
     def _extract_graph_update_batch(self, source: str, items: list[tuple[str, Evidence]]) -> Dict[str, Any]:
-        user_payload = {
-            "source": source,
-            "graph_memory": self.writer.load_graph_memory(),
-            "known_entities": self.writer.entity_names(),
-            "items": [
-                {
-                    "index": index,
-                    "evidence_ref": evidence.ref,
-                    "text": text,
-                }
-                for index, (text, evidence) in enumerate(items)
-            ],
-        }
+        user_payload = self._base_payload(
+            source,
+            exclude_block_ids=[evidence.block_id for _, evidence in items],
+        )
+        user_payload["items"] = [
+            {
+                "index": index,
+                "evidence_ref": evidence.ref,
+                "text": text,
+            }
+            for index, (text, evidence) in enumerate(items)
+        ]
         return self._run_graph_agent(user_payload, source)
+
+    def _base_payload(self, source: str, *, exclude_block_ids: list[str]) -> Dict[str, Any]:
+        return {
+            "source": source,
+            "meeting": {
+                "title": self.writer.title,
+                "context": self.writer.context,
+            },
+            "graph_memory": self.writer.load_graph_memory(),
+            "known_entities": self.writer.entity_catalog(limit=40),
+            "recent_transcript_turns": self.writer.recent_transcript_turns(
+                exclude_block_ids=exclude_block_ids,
+                limit=4,
+            ),
+            "recent_manual_notes": self.writer.recent_manual_notes(limit=2),
+        }
 
     def _run_graph_agent(self, user_payload: Dict[str, Any], source: str) -> Dict[str, Any]:
         result = asyncio.run(
