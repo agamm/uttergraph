@@ -23,7 +23,7 @@ from .console import (
 from .dictation import DictationConfig, DictationTranscriber
 from .graph import GraphAgent, GraphWorker
 from .meeting import MeetingWriter
-from .tui import MeetingApp
+from .tui import MeetingApp, _is_stop_intent
 
 
 STOP_PHRASES = {
@@ -33,7 +33,37 @@ STOP_PHRASES = {
     "stop recording",
     "quit",
     "exit",
+    "/end",
+    "/stop",
 }
+
+
+DEFAULT_AGENT_MODEL = "gpt-4.1-mini"
+DEFAULT_CONSOLIDATE_MODEL = "gpt-4.1"
+DEFAULT_DICTATION_MODEL = "gpt-4o-transcribe-diarize"
+
+
+def _default_meetings_dir() -> Path:
+    """Stable default: $XDG_DATA_HOME/uttergraph/meetings, else ~/Documents/Uttergraph/meetings."""
+    xdg_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_home:
+        return Path(xdg_home).expanduser() / "uttergraph" / "meetings"
+    documents = Path.home() / "Documents"
+    if documents.exists():
+        return documents / "Uttergraph" / "meetings"
+    return Path.home() / ".uttergraph" / "meetings"
+
+
+def _load_env_files() -> None:
+    """Load .env from CWD, $XDG_CONFIG_HOME/uttergraph, and ~/.config/uttergraph in priority order."""
+    candidates = [Path.cwd() / ".env"]
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        candidates.append(Path(xdg_config).expanduser() / "uttergraph" / ".env")
+    candidates.append(Path.home() / ".config" / "uttergraph" / ".env")
+    for path in candidates:
+        if path.is_file():
+            load_dotenv(path, override=False)
 
 
 @dataclass(frozen=True)
@@ -68,10 +98,19 @@ def build_parser() -> argparse.ArgumentParser:
     start_parser = subparsers.add_parser("start", help="start a live meeting capture")
     start_parser.add_argument("--title", help="meeting title/client")
     start_parser.add_argument("--context", help="optional background context")
-    start_parser.add_argument("--meetings-dir", default="meetings", help="directory where meeting vaults are created")
+    start_parser.add_argument(
+        "--meetings-dir",
+        default=None,
+        help="directory where meeting vaults are created (default: $XDG_DATA_HOME/uttergraph/meetings or ~/Documents/Uttergraph/meetings)",
+    )
     start_parser.add_argument("--input-device", help="audio input device id or unique name substring")
     start_parser.add_argument("--new", action="store_true", help="start a new meeting instead of resuming a paused one")
     start_parser.add_argument("--no-obsidian", action="store_true", help="do not try to open Obsidian")
+    start_parser.add_argument(
+        "--no-register-obsidian-vault",
+        action="store_true",
+        help="don't add this meeting to ~/Library/Application Support/obsidian/obsidian.json (the URI switch to the new vault will likely fail without registration)",
+    )
     start_parser.add_argument("--chunk-ms", type=int, default=None, help=argparse.SUPPRESS)
     start_parser.add_argument("--language", default=None, help=argparse.SUPPRESS)
     start_parser.add_argument("--dictation-model", default=None, help=argparse.SUPPRESS)
@@ -79,13 +118,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def start(args: argparse.Namespace) -> int:
-    load_dotenv(Path.cwd() / ".env")
+    _load_env_files()
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        say("OPENAI_API_KEY is required. Add it to .env or export it before starting.")
+        say(
+            "OPENAI_API_KEY is required.\n"
+            "Set it in one of:\n"
+            "  - .env in your current directory\n"
+            "  - $XDG_CONFIG_HOME/uttergraph/.env\n"
+            "  - ~/.config/uttergraph/.env\n"
+            "  - process environment\n"
+        )
+        return 2
+    if not _validate_openai_key(api_key):
         return 2
 
-    meetings_dir = Path(args.meetings_dir).expanduser().resolve()
+    raw_dir = args.meetings_dir or os.environ.get("UTTERGRAPH_MEETINGS_DIR")
+    if raw_dir:
+        meetings_dir = Path(raw_dir).expanduser().resolve()
+    else:
+        meetings_dir = _default_meetings_dir().resolve()
+    _print_startup_banner(meetings_dir)
     try:
         writer, device = _setup(args, meetings_dir)
     except KeyboardInterrupt:
@@ -107,7 +160,8 @@ def start(args: argparse.Namespace) -> int:
     services.graph_agent = GraphAgent(
         writer,
         api_key=api_key,
-        model=os.environ.get("UTTERGRAPH_AGENT_MODEL", "gpt-5.5"),
+        model=os.environ.get("UTTERGRAPH_AGENT_MODEL", DEFAULT_AGENT_MODEL),
+        consolidate_model=os.environ.get("UTTERGRAPH_CONSOLIDATE_MODEL", DEFAULT_CONSOLIDATE_MODEL),
     )
     services.graph = GraphWorker(services.graph_agent)
     services.recorder = AudioRecorder(writer=writer, device=device, chunk_ms=_chunk_ms(args))
@@ -118,14 +172,14 @@ def start(args: argparse.Namespace) -> int:
         graph=services.graph,
         config=DictationConfig(
             api_key=api_key,
-            model=args.dictation_model or os.environ.get("UTTERGRAPH_DICTATION_MODEL", "gpt-4o-transcribe-diarize"),
+            model=args.dictation_model or os.environ.get("UTTERGRAPH_DICTATION_MODEL", DEFAULT_DICTATION_MODEL),
             language=args.language or os.environ.get("UTTERGRAPH_LANGUAGE", "en"),
         ),
     )
 
     def handle_submit(line: str) -> None:
         evidence = writer.write_manual_note(line)
-        if line.lower() in STOP_PHRASES:
+        if _is_stop_intent(line, STOP_PHRASES):
             return
         services.graph.process_manual_note(line, evidence)  # type: ignore[union-attr]
 
@@ -141,6 +195,7 @@ def start(args: argparse.Namespace) -> int:
                 target=writer.try_open_obsidian,
                 name="uttergraph-obsidian-launcher",
                 daemon=True,
+                kwargs={"register_vault": not args.no_register_obsidian_vault},
             )
             thread.start()
             services.threads.append(thread)
@@ -263,6 +318,47 @@ def _shutdown(ui: MeetingApp, services: Services, args: argparse.Namespace) -> i
         writer.pause()
     say(f"Saved meeting: {writer.root}")
     return 0
+
+
+def _validate_openai_key(api_key: str) -> bool:
+    """Quick sanity check on the key. Always returns True so offline starts still record.
+
+    Distinguishes auth failures (printed prominently) from network failures (soft warning).
+    Recording is the source of truth — we never block capture on a network probe.
+    """
+    if os.environ.get("UTTERGRAPH_SKIP_KEY_CHECK", "").strip():
+        return True
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key)
+        client.with_options(timeout=5.0).models.list()
+    except Exception as exc:
+        message = str(exc).lower()
+        if "401" in message or "invalid api key" in message or "incorrect api key" in message:
+            say(
+                "OpenAI rejected the API key (401). Recording will still start, but transcription "
+                "and graph extraction will fail until the key is fixed.\n"
+                "Set UTTERGRAPH_SKIP_KEY_CHECK=1 to suppress this check next time."
+            )
+        else:
+            say(
+                f"OpenAI key probe failed (likely offline): {exc}. Recording will start; "
+                "transcription will queue locally and resume when connectivity returns."
+            )
+    return True
+
+
+def _print_startup_banner(meetings_dir: Path) -> None:
+    """One-time heads-up about what gets sent off-machine and roughly what it costs."""
+    if os.environ.get("UTTERGRAPH_QUIET", "").strip():
+        return
+    say(
+        "uttergraph: live local recorder + OpenAI transcription + agent graph editor.\n"
+        "Audio chunks and meeting prompts are sent to the OpenAI API. Local files stay on disk.\n"
+        "Expect roughly $1-5 per hour at default models; tune via UTTERGRAPH_AGENT_MODEL etc.\n"
+        f"Meetings dir: {meetings_dir}\n"
+    )
 
 
 def _chunk_ms(args: argparse.Namespace) -> int:

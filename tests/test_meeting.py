@@ -9,9 +9,11 @@ from urllib.parse import parse_qs, urlparse
 
 import uttergraph.meeting as meeting_module
 from uttergraph.cli import _choose_resume_or_new
+from uttergraph.dictation import _looks_like_diarize_unavailable
 from uttergraph.graph import GraphAgent, GraphQueueLog, GraphTask, GraphWorker
 from uttergraph.meeting import Evidence
 from uttergraph.meeting import MeetingWriter, safe_obsidian_name, slugify
+from uttergraph.tui import _is_stop_intent
 
 
 @dataclass
@@ -200,7 +202,7 @@ def test_graph_agent_writes_claims_and_memory(tmp_path) -> None:
     memory = writer.load_graph_memory()
     assert "post merger value" in memory["active_threads"]
     assert memory["canonical_entities"][0]["aliases"] == ["Air Group", "Alaska"]
-    assert runner.prompts[0]["known_entity_names"] == []
+    assert runner.prompts[0]["known_entities"] == {}
 
 
 def test_graph_index_has_one_line_per_entity(tmp_path) -> None:
@@ -478,7 +480,8 @@ def test_choose_resume_or_new_selector_options_and_delete_title(tmp_path) -> Non
     assert not writer.root.exists()
 
 
-def test_try_open_obsidian_opens_meeting_vault_uri(monkeypatch, tmp_path) -> None:
+def test_try_open_obsidian_no_register_skips_obsidian_json(monkeypatch, tmp_path) -> None:
+    """With register_vault=False the launcher must NOT touch obsidian.json or hit the URI scheme."""
     writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
     home = tmp_path / "home"
     commands = []
@@ -486,7 +489,7 @@ def test_try_open_obsidian_opens_meeting_vault_uri(monkeypatch, tmp_path) -> Non
     class FakeResult:
         returncode = 0
         stderr = ""
-        stdout = "false"
+        stdout = ""
 
     def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
         commands.append(command)
@@ -498,11 +501,91 @@ def test_try_open_obsidian_opens_meeting_vault_uri(monkeypatch, tmp_path) -> Non
     monkeypatch.setattr(meeting_module, "show_action_busy", lambda message: None)
     monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
 
+    assert writer.try_open_obsidian(register_vault=False) is True
+
+    # Only `open -a Obsidian <path>`. No osascript poll, no obsidian:// URI scheme.
+    assert commands == [["open", "-a", "Obsidian", str(writer.root)]]
+    assert not (home / "Library" / "Application Support" / "obsidian" / "obsidian.json").exists()
+    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
+    open_event = next(event for event in events if event["type"] == "obsidian.open_attempted")
+    assert open_event["registered"] is False
+    assert open_event["uri_target"] == str(writer.graph_path)
+
+
+def test_try_open_obsidian_default_registers_and_switches(monkeypatch, tmp_path) -> None:
+    """Default flow registers the new vault and switches focus via the obsidian:// URI."""
+    writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
+    home = tmp_path / "home"
+    commands = []
+
+    class FakeResult:
+        def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
+        commands.append(command)
+        if command and command[0] == "osascript":
+            return FakeResult(stdout="true")
+        return FakeResult()
+
+    monkeypatch.setattr(meeting_module.sys, "platform", "darwin")
+    monkeypatch.setattr(meeting_module.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(meeting_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(meeting_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(meeting_module, "show_action_busy", lambda message: None)
+    monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
+
+    # Default call (no register_vault kwarg) should register and switch.
     assert writer.try_open_obsidian() is True
-    assert commands[0][0] == "osascript"
-    assert commands[1] == ["open", "-a", "Obsidian", str(writer.root)]
-    assert commands[2][0] == "open"
-    parsed = urlparse(commands[2][1])
+
+    open_calls = [c for c in commands if c[:1] == ["open"]]
+    assert open_calls[0] == ["open", "-a", "Obsidian", str(writer.root)]
+    parsed = urlparse(open_calls[1][1])
+    assert parsed.scheme == "obsidian"
+    config = json.loads((home / "Library" / "Application Support" / "obsidian" / "obsidian.json").read_text())
+    vault_id = next(iter(config["vaults"].keys()))
+    assert config["vaults"][vault_id]["path"] == str(writer.root)
+    query = parse_qs(parsed.query)
+    assert query["vault"] == [vault_id]
+
+
+def test_try_open_obsidian_register_vault_uses_uri_scheme(monkeypatch, tmp_path) -> None:
+    """Opt-in vault registration writes obsidian.json and switches via the obsidian:// scheme."""
+    writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
+    home = tmp_path / "home"
+    commands = []
+
+    class FakeResult:
+        def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
+        commands.append(command)
+        # Simulate Obsidian already running so the readiness poll returns immediately.
+        if command and command[0] == "osascript":
+            return FakeResult(stdout="true")
+        return FakeResult()
+
+    monkeypatch.setattr(meeting_module.sys, "platform", "darwin")
+    monkeypatch.setattr(meeting_module.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(meeting_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(meeting_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(meeting_module, "show_action_busy", lambda message: None)
+    monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
+
+    assert writer.try_open_obsidian(register_vault=True) is True
+
+    # `open -a Obsidian /path` happens first; readiness poll runs `osascript`; URI open follows.
+    open_calls = [c for c in commands if c[:1] == ["open"]]
+    osascript_calls = [c for c in commands if c[:1] == ["osascript"]]
+    assert open_calls[0] == ["open", "-a", "Obsidian", str(writer.root)]
+    assert len(osascript_calls) >= 1
+    assert open_calls[1][0] == "open"
+    parsed = urlparse(open_calls[1][1])
     assert parsed.scheme == "obsidian"
     assert parsed.netloc == "open"
     query = parse_qs(parsed.query)
@@ -512,66 +595,26 @@ def test_try_open_obsidian_opens_meeting_vault_uri(monkeypatch, tmp_path) -> Non
     vault_id = next(iter(config["vaults"].keys()))
     assert config["vaults"][vault_id]["path"] == str(writer.root)
     assert query["vault"] == [vault_id]
-    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
-    open_event = next(event for event in events if event["type"] == "obsidian.open_attempted")
-    assert open_event["command"] == "open obsidian://open?vault=<vault-id>&file=graph.md"
-    assert open_event["uri_target"] == str(writer.graph_path)
 
 
-def test_try_open_obsidian_reports_uri_switch_failure(monkeypatch, tmp_path) -> None:
-    writer = MeetingWriter.create(tmp_path / "meetings", "Acme Discovery", "")
-    home = tmp_path / "home"
-
-    class FakeResult:
-        def __init__(self, returncode: int, stderr: str = "", stdout: str = "") -> None:
-            self.returncode = returncode
-            self.stderr = stderr
-            self.stdout = stdout
-
-    def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
-        if command[0] == "osascript":
-            return FakeResult(0, stdout="false")
-        if command[:3] == ["open", "-a", "Obsidian"]:
-            return FakeResult(0)
-        return FakeResult(1, "vault not found")
-
-    monkeypatch.setattr(meeting_module.sys, "platform", "darwin")
-    monkeypatch.setattr(meeting_module.Path, "home", classmethod(lambda cls: home))
-    monkeypatch.setattr(meeting_module.subprocess, "run", fake_run)
-    monkeypatch.setattr(meeting_module, "show_action_busy", lambda message: None)
-    monkeypatch.setattr(meeting_module, "show_action", lambda message: None)
-
-    assert writer.try_open_obsidian() is False
-
-    events = [json.loads(line) for line in writer.events_path.read_text(encoding="utf-8").splitlines()]
-    failed = next(event for event in events if event["type"] == "obsidian.open_failed")
-    assert failed["uri_target"] == str(writer.graph_path)
-    assert failed["vault_uri_open_error"] == "vault not found"
-
-
-def test_register_obsidian_vault_prunes_old_uttergraph_meetings(monkeypatch, tmp_path) -> None:
+def test_register_obsidian_vault_leaves_other_entries_untouched(monkeypatch, tmp_path) -> None:
+    """Registration must add this vault without modifying or deleting unrelated entries."""
     meetings_dir = tmp_path / "meetings"
-    old_meeting = meetings_dir / "2026-04-27-old"
-    old_meeting.mkdir(parents=True)
-    stale_meeting = meetings_dir / "2026-04-27-deleted"
+    other_meeting = meetings_dir / "2026-04-27-other"
+    other_meeting.mkdir(parents=True)
+    stale_meeting = meetings_dir / "2026-04-27-deleted"  # Doesn't exist on disk.
     other_vault = tmp_path / "other-vault"
     other_vault.mkdir()
     writer = MeetingWriter.create(meetings_dir, "Current", "")
     home = tmp_path / "home"
     config_path = home / "Library" / "Application Support" / "obsidian" / "obsidian.json"
     config_path.parent.mkdir(parents=True)
-    config_path.write_text(
-        json.dumps(
-            {
-                "vaults": {
-                    "old": {"path": str(old_meeting), "open": True},
-                    "stale": {"path": str(stale_meeting), "open": True},
-                    "other": {"path": str(other_vault), "open": True},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
+    original_vaults = {
+        "other_meeting": {"path": str(other_meeting), "open": True},
+        "stale": {"path": str(stale_meeting), "open": True},
+        "other_vault": {"path": str(other_vault), "open": True},
+    }
+    config_path.write_text(json.dumps({"vaults": dict(original_vaults)}), encoding="utf-8")
 
     monkeypatch.setattr(meeting_module.Path, "home", classmethod(lambda cls: home))
     vault_id = writer._register_obsidian_vault()
@@ -580,6 +623,180 @@ def test_register_obsidian_vault_prunes_old_uttergraph_meetings(monkeypatch, tmp
     vaults = config["vaults"]
     assert vaults[vault_id]["path"] == str(writer.root)
     assert vaults[vault_id]["open"] is True
-    assert vaults["old"]["open"] is False
-    assert "stale" not in vaults
-    assert vaults["other"]["open"] is True
+    # All pre-existing entries must remain exactly as they were.
+    for key, value in original_vaults.items():
+        assert vaults[key] == value
+
+
+def test_slash_stop_commands_match_with_extra_text() -> None:
+    phrases = {"quit", "exit", "stop recording"}
+    # Exact phrase still works.
+    assert _is_stop_intent("quit", phrases)
+    assert _is_stop_intent("Stop Recording", phrases)
+    # /end and /stop with trailing text trigger stop.
+    assert _is_stop_intent("/end", phrases)
+    assert _is_stop_intent("/end the meeting please", phrases)
+    assert _is_stop_intent("/stop", phrases)
+    assert _is_stop_intent("/stop now", phrases)
+    # Substrings of stop words inside ordinary speech do not match.
+    assert not _is_stop_intent("the API will exit cleanly when done", phrases)
+    assert not _is_stop_intent("we'll quit the project", phrases)
+    assert not _is_stop_intent("/endpoint analysis", phrases)
+
+
+def test_write_entity_wikifies_plain_text_references_to_known_entities(tmp_path) -> None:
+    """Reproduces the bug from 2026-05-06-untitled-meeting: agent writes plain-text targets
+    in relationship lines, breaking Obsidian's graph view. Writer must wrap them mechanically.
+    """
+    writer = MeetingWriter.create(tmp_path / "meetings", "Test", "")
+    # Pretend AI Build-out and Budget were created earlier in this meeting.
+    writer.write_entity(
+        "AI Build-out",
+        "---\ntype: process\nsource: meeting\nconfidence: medium\naliases: []\n---\n\n# AI Build-out\n",
+    )
+    writer.write_entity(
+        "Budget",
+        "---\ntype: objective\nsource: meeting\nconfidence: medium\naliases: []\n---\n\n# Budget\n",
+    )
+    # Now write Bill with the same shape the broken agent emitted: plain-text targets.
+    writer.write_entity(
+        "Bill",
+        (
+            "---\ntype: person\nsource: meeting\nconfidence: medium\naliases: []\n---\n\n"
+            "# Bill\n\n"
+            "## Claims\n\n"
+            "- Bill is connected to the budget for the AI Build-out. Evidence: [[notes#^note-000002]]\n\n"
+            "## Relationships\n\n"
+            "- consultant for AI Build-out. Evidence: [[transcript#^seg-000005]]\n"
+            "- associated with Budget. Evidence: [[notes#^note-000002]]\n"
+        ),
+    )
+    bill_md = (writer.entities_dir / "Bill.md").read_text(encoding="utf-8")
+    # Plain-text references to peers must now be wikilinks.
+    assert "[[AI Build-out]]" in bill_md
+    assert "[[Budget]]" in bill_md
+    # The bug was that these were unbracketed; assert no unbracketed remnants survive.
+    assert "consultant for AI Build-out." not in bill_md.replace("[[AI Build-out]]", "<L>")
+    assert "associated with Budget." not in bill_md.replace("[[Budget]]", "<L>")
+    # The H1 stays unwrapped (Bill is the entity's own name in its heading).
+    assert "# Bill\n" in bill_md
+    # Pre-existing wikilinks (evidence refs) remain intact and not double-wrapped.
+    assert "[[transcript#^seg-000005]]" in bill_md
+    assert "[[[[" not in bill_md
+
+
+def test_safe_obsidian_name_collapses_spelled_letter_sequences() -> None:
+    """Diarization model emits 'K_K_R_' for spelled-out letters; we collapse to 'KKR'."""
+    assert safe_obsidian_name("K_K_R_") == "KKR"
+    assert safe_obsidian_name("A.B.C.") == "ABC"
+    assert safe_obsidian_name("I-B-M") == "IBM"
+    # Multi-letter-token names with underscores must NOT be collapsed.
+    assert safe_obsidian_name("node_modules") == "node_modules"
+    assert safe_obsidian_name("gpt-4o-transcribe") == "gpt-4o-transcribe"
+    assert safe_obsidian_name("Acme Inc") == "Acme Inc"
+
+
+def test_write_entity_canonicalizes_alias_wikilinks(tmp_path) -> None:
+    """If [[Alias]] points at an entity that has Alias in its frontmatter, rewrite to canonical."""
+    writer = MeetingWriter.create(tmp_path / "meetings", "Test", "")
+    # KKR is canonical; "K_K_R_" is one of its aliases.
+    writer.write_entity(
+        "KKR",
+        (
+            "---\ntype: organization\nsource: meeting\nconfidence: medium\naliases:\n"
+            "  - K_K_R_\n  - KKR Inc\n---\n\n# KKR\n"
+        ),
+    )
+    # Now an entity that the agent wrote referring to [[K_K_R_]] should get canonicalized.
+    writer.write_entity(
+        "Josh",
+        (
+            "---\ntype: person\nsource: meeting\nconfidence: medium\naliases: []\n---\n\n# Josh\n\n"
+            "## Relationships\n\n"
+            "- works at [[K_K_R_]]. Evidence: [[transcript#^seg-000001]]\n"
+        ),
+    )
+    josh = (writer.entities_dir / "Josh.md").read_text(encoding="utf-8")
+    assert "[[KKR|K_K_R_]]" in josh or "[[KKR]]" in josh
+    assert "[[K_K_R_]]" not in josh
+    # Transclusion targets must be left alone.
+    assert "[[transcript#^seg-000001]]" in josh
+
+
+def test_write_entity_strips_self_wikilinks_in_own_body(tmp_path) -> None:
+    """[[Budget|budget]] inside Budget.md must be unwrapped (no self-loop clutter)."""
+    writer = MeetingWriter.create(tmp_path / "meetings", "Test", "")
+    writer.write_entity(
+        "Budget",
+        (
+            "---\ntype: concept\nsource: meeting\nconfidence: medium\naliases: []\n---\n\n"
+            "# Budget\n\n"
+            "## Claims\n\n"
+            "- The [[Budget|budget]] is $200k. Evidence: [[transcript#^seg-000014]]\n"
+            "- [[Budget]] covers travel and consultants. Evidence: [[transcript#^seg-000015]]\n"
+        ),
+    )
+    body = (writer.entities_dir / "Budget.md").read_text(encoding="utf-8")
+    assert "[[Budget|budget]]" not in body
+    assert "[[Budget]]" not in body
+    assert "The budget is $200k" in body
+    assert "Budget covers travel" in body
+    # Evidence wikilinks are not self-references; must remain.
+    assert "[[transcript#^seg-000014]]" in body
+
+
+def test_wikify_is_idempotent_and_preserves_frontmatter_and_code(tmp_path) -> None:
+    writer = MeetingWriter.create(tmp_path / "meetings", "Test", "")
+    writer.write_entity(
+        "Sarah",
+        "---\ntype: person\nsource: meeting\nconfidence: medium\naliases:\n  - Sarah Smith\n---\n\n# Sarah\n",
+    )
+    initial = (
+        "---\ntype: process\nsource: meeting\nconfidence: medium\naliases:\n  - Sarah\n---\n\n"
+        "# Onboarding\n\n"
+        "```\n"
+        "Sarah-CLI\n"  # inside fenced code; must NOT be wikified
+        "```\n\n"
+        "## Relationships\n\n"
+        "- owned by [[Sarah]]. Evidence: [[transcript#^seg-000001]]\n"
+    )
+    writer.write_entity("Onboarding", initial)
+    written = (writer.entities_dir / "Onboarding.md").read_text(encoding="utf-8")
+    # The aliases entry "Sarah" inside frontmatter must remain plain.
+    assert "  - Sarah\n" in written
+    # The fenced code line must remain plain.
+    assert "Sarah-CLI" in written
+    assert "[[Sarah-CLI" not in written
+    # Already-wikified [[Sarah]] in relationships must not be double-wrapped.
+    assert written.count("[[Sarah]]") == 1
+    # Idempotent: writing the produced output again should not change it.
+    writer.write_entity("Onboarding", written)
+    second = (writer.entities_dir / "Onboarding.md").read_text(encoding="utf-8")
+    assert second == written
+
+
+def test_diarize_fallback_only_on_auth_or_404() -> None:
+    class FakeApiError(Exception):
+        def __init__(self, message: str, status_code: int) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    # 404 + diarize-flavored message → fall back.
+    exc_404 = FakeApiError("Model gpt-4o-transcribe-diarize not found", 404)
+    assert _looks_like_diarize_unavailable(exc_404, str(exc_404))
+
+    # 401 + diarize-flavored message → fall back.
+    exc_401 = FakeApiError("Invalid API key for diarized model", 401)
+    assert _looks_like_diarize_unavailable(exc_401, str(exc_401))
+
+    # 500 with diarized_json mentioned → do NOT fall back; that's a transient.
+    exc_500 = FakeApiError("Internal server error processing diarized_json", 500)
+    assert not _looks_like_diarize_unavailable(exc_500, str(exc_500))
+
+    # Connection timeout → do NOT fall back.
+    exc_timeout = Exception("Read timed out")
+    assert not _looks_like_diarize_unavailable(exc_timeout, str(exc_timeout))
+
+    # Strong textual signal without status code (older SDK wrappers).
+    exc_text = Exception("model_not_found: gpt-4o-transcribe-diarize")
+    assert _looks_like_diarize_unavailable(exc_text, str(exc_text))

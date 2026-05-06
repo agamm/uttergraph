@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -35,25 +38,62 @@ def now_iso() -> str:
 
 def _atomic_write_text(path: Path, content: str) -> None:
     """Write text to *path* atomically so concurrent readers never see partial content."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=str(path.parent),
+        prefix="." + path.name + ".",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_name = handle.name
+    try:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    finally:
+        handle.close()
+    try:
+        os.replace(tmp_name, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 
 
 def slugify(value: str, fallback: str = "meeting") -> str:
-    value = value.strip().lower()
-    value = BAD_OBSIDIAN_CHARS.sub(" ", value)
-    value = re.sub(r"[^a-z0-9]+", "-", value)
-    value = value.strip("-")
-    return value or fallback
+    """Lowercase ASCII slug. Folds accented characters before stripping non-alphanumerics."""
+    folded = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    folded = folded.strip().lower()
+    folded = BAD_OBSIDIAN_CHARS.sub(" ", folded)
+    folded = re.sub(r"[^a-z0-9]+", "-", folded)
+    folded = folded.strip("-")
+    return folded or fallback
+
+
+_SPELLED_LETTERS_RE = re.compile(r"^([A-Za-z])(?:[_\-.\s]+([A-Za-z]))+[_\-.\s]*$")
+
+
+def _collapse_spelled_letters(value: str) -> str:
+    """Detect diarization "K_K_R_" / "A.B.C." / "I-B-M" style spellings and join them.
+
+    Only fires on tight all-single-letter sequences so legitimate underscored or hyphenated
+    multi-letter names ("node_modules", "gpt-4o") are untouched.
+    """
+    stripped = value.strip()
+    if _SPELLED_LETTERS_RE.match(stripped):
+        return re.sub(r"[_\-.\s]+", "", stripped).upper()
+    return value
 
 
 def safe_obsidian_name(value: str, fallback: str = "Entity") -> str:
     value = BAD_OBSIDIAN_CHARS.sub(" ", value).strip()
     value = re.sub(r"\s+", " ", value)
     value = value.strip(". ")
+    value = _collapse_spelled_letters(value)
     return value or fallback
 
 
@@ -165,10 +205,33 @@ class MeetingWriter:
 
     def _initialize_files(self) -> None:
         self._ensure_structure()
+        # Reset Obsidian's per-vault workspace cache so a freshly-recreated vault at the same
+        # path doesn't inherit ghost nodes from a previously-deleted meeting. Obsidian rebuilds
+        # workspace.json from disk on open, so removing it forces a clean view.
+        self._reset_obsidian_workspace_cache()
         context_block = ""
         if self.context:
             context_block = "\n## Background Context\n\n" + self.context.strip() + "\n"
         self.transcript_path.write_text("# Transcript\n" + context_block + "\n", encoding="utf-8")
+
+    def _reset_obsidian_workspace_cache(self) -> None:
+        """Remove cached workspace files inside .obsidian/ so Obsidian recomputes from the vault."""
+        obsidian_dir = self.root / ".obsidian"
+        if not obsidian_dir.exists():
+            return
+        for name in ("workspace.json", "workspace-mobile.json", "workspaces.json"):
+            stale = obsidian_dir / name
+            with contextlib.suppress(OSError):
+                if stale.exists():
+                    stale.unlink()
+        # Cache subdirectories Obsidian uses for indices.
+        for subdir_name in ("workspace", "cache"):
+            subdir = obsidian_dir / subdir_name
+            if subdir.is_dir():
+                with contextlib.suppress(OSError):
+                    for path in subdir.rglob("*"):
+                        if path.is_file():
+                            path.unlink()
 
     def _ensure_structure(self) -> None:
         for path in [
@@ -256,6 +319,19 @@ class MeetingWriter:
             return []
         return sorted(path.stem for path in self.entities_dir.glob("*.md"))
 
+    def entity_contents(self) -> Dict[str, str]:
+        """Return {name: full markdown} for every entity. Used to inline state into agent prompts."""
+        if not self.entities_dir.exists():
+            return {}
+        contents: Dict[str, str] = {}
+        with self._lock:
+            for path in sorted(self.entities_dir.glob("*.md")):
+                try:
+                    contents[path.stem] = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+        return contents
+
     def recent_transcript_turns(
         self,
         *,
@@ -309,7 +385,11 @@ class MeetingWriter:
             current["canonical_entities"] = _merge_canonical_entities(
                 current.get("canonical_entities"),
                 memory.get("canonical_entities"),
-                limit=80,
+                limit=200,
+            )
+            current["meeting_kind"] = _merge_meeting_kind(
+                current.get("meeting_kind"),
+                memory.get("meeting_kind"),
             )
             _atomic_write_text(
                 self.graph_memory_path,
@@ -402,12 +482,33 @@ class MeetingWriter:
             return path.read_text(encoding="utf-8")
 
     def write_entity(self, name: str, content: str) -> Path:
-        """Atomically create or overwrite an entity file. Refreshes the graph index."""
+        """Atomically create or overwrite an entity file. Refreshes the graph index.
+
+        Runs three repair passes before the atomic write:
+          1. Wikify: wrap any unbracketed mention of a known entity name with [[…]].
+          2. Canonicalize: rewrite [[Alias]] references to point at the canonical entity that
+             declares Alias in its frontmatter aliases (fixes K_K_R_ vs [[KKR]] split-node bugs).
+             Includes the current entity's own aliases — references like [[AI initiative]] inside
+             [[Strategic AI initiatives]]'s body get rewritten so the next pass can strip them.
+          3. Self-link strip: remove [[Self]] / [[Self|alias]] wikilinks inside the entity's
+             own body — Obsidian doesn't render self-loops and they only clutter the markdown.
+        """
         with self._lock:
             clean_name = safe_obsidian_name(name)
             path = self.entities_dir / (clean_name + ".md")
             existed = path.exists()
-            _atomic_write_text(path, content)
+            known = set(self.entity_names())
+            alias_map = self._build_alias_map(exclude=clean_name)
+            # Aliases declared in the *incoming* content for this entity must also map to it,
+            # so [[AliasOfSelf]] references inside the body get canonicalized then stripped.
+            for alias in _frontmatter_aliases(content):
+                alias_map.setdefault(alias.casefold(), clean_name)
+            # Wikify references to OTHER entities only.
+            known.discard(clean_name)
+            wikified = _wikify_entity_references(content, known)
+            canonicalized = _canonicalize_wikilinks(wikified, alias_map)
+            cleaned = _strip_self_wikilinks(canonicalized, clean_name)
+            _atomic_write_text(path, cleaned)
             self._refresh_graph_index()
             self.append_event(
                 {
@@ -480,6 +581,28 @@ class MeetingWriter:
             )
             return path
 
+    def _build_alias_map(self, *, exclude: str) -> Dict[str, str]:
+        """Map alias-or-canonical-name (case-folded) -> canonical entity filename stem.
+
+        Excludes one entity from the source set (used so an entity's own aliases don't rewrite
+        wikilinks inside its own body).
+        """
+        alias_map: Dict[str, str] = {}
+        for path in sorted(self.entities_dir.glob("*.md")):
+            stem = path.stem
+            if stem == exclude:
+                continue
+            alias_map[stem.casefold()] = stem
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            for alias in _frontmatter_aliases(text):
+                key = alias.casefold()
+                # First entity to claim a given alias wins; later entities don't override.
+                alias_map.setdefault(key, stem)
+        return alias_map
+
     def _refresh_graph_index(self) -> None:
         """Regenerate graph.md as a derived index of every entity file."""
         names = sorted(path.stem for path in self.entities_dir.glob("*.md"))
@@ -512,60 +635,78 @@ class MeetingWriter:
         if changed:
             graph_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    def try_open_obsidian(self) -> bool:
+    def try_open_obsidian(self, *, register_vault: bool = True) -> bool:
+        """Open the meeting directory in Obsidian and switch focus to it via the obsidian:// URI.
+
+        Registration writes a single entry to ~/Library/Application Support/obsidian/obsidian.json.
+        We never quit a running Obsidian and never modify or remove other vault entries — those
+        were the hostile behaviors removed earlier. Pass register_vault=False to skip writing to
+        obsidian.json (the URI switch will likely fail in that case, but `open -a Obsidian` will
+        still bring the app forward).
+        """
         if sys.platform != "darwin":
             say("Obsidian launch skipped: not macOS. Meeting directory: " + str(self.root))
             return False
         (self.root / ".obsidian").mkdir(exist_ok=True)
+        # If the user "delete-and-restart"ed onto a vault path Obsidian still has open, the live
+        # app will rewrite workspace.json with stale ghost-entity filenames after our reset.
+        # Wipe again here, immediately before the URI switch, to win that race.
+        self._reset_obsidian_workspace_cache()
         show_action_busy("Opening Obsidian vault...")
-        was_running = _macos_app_is_running("Obsidian")
-        if was_running:
-            _quit_macos_app("Obsidian")
-            _wait_for_macos_app_to_quit("Obsidian", timeout=5.0)
-        vault_id = self._register_obsidian_vault()
-        vault_uri = _obsidian_vault_file_uri(vault_id, self.graph_path.name)
         app_code, app_error = _run_open_command(["open", "-a", "Obsidian", str(self.root)])
-        if app_code == 0:
-            time.sleep(1.0)
-        vault_uri_code, vault_uri_error = _run_open_command(["open", vault_uri])
-        uri_code = vault_uri_code
-        used_uri_command = "open obsidian://open?vault=<vault-id>&file=graph.md"
+        uri_code: Optional[int] = None
+        uri_error = ""
+        vault_id: Optional[str] = None
+        if register_vault:
+            vault_id = self._register_obsidian_vault()
+            if vault_id:
+                # Wait briefly for Obsidian to come up before asking it to switch vaults.
+                # Bounded poll: faster than a fixed 1s sleep when Obsidian was already running,
+                # and gives slow cold-starts up to 3s before we try the URI.
+                _wait_for_obsidian_ready(timeout=3.0)
+                vault_uri = _obsidian_vault_file_uri(vault_id, self.graph_path.name)
+                uri_code, uri_error = _run_open_command(["open", vault_uri])
         show_action_busy(None)
-        if uri_code != 0:
-            if app_code == 0:
-                say("Opened Obsidian, but could not switch to this meeting vault.")
-            else:
-                say("Could not open Obsidian.")
-            say("Meeting directory: " + str(self.root))
+        # Success = either app open or URI switch worked. URI switch is what actually focuses
+        # the new meeting vault when other Obsidian windows are already open.
+        switched = uri_code == 0
+        opened = app_code == 0 or switched
+        if not opened:
+            say("Could not open Obsidian. Meeting directory: " + str(self.root))
             self.append_event(
                 {
                     "type": "obsidian.open_failed",
                     "vault_id": vault_id,
-                    "command": used_uri_command,
                     "app_open_returncode": app_code,
                     "app_open_error": app_error,
                     "uri_open_returncode": uri_code,
-                    "vault_uri_open_returncode": vault_uri_code,
-                    "vault_uri_open_error": vault_uri_error,
+                    "uri_open_error": uri_error,
                     "uri_target": str(self.graph_path),
                 }
             )
             return False
-        show_status("Opened Obsidian vault")
+        if register_vault and not switched:
+            # App opened but URI switch failed — Obsidian likely showed a previously-open vault.
+            say(
+                "Obsidian opened, but switching to this meeting vault failed. "
+                "If you see an old meeting, click this vault in Obsidian's vault picker: "
+                + str(self.root)
+            )
+        show_status("Switched Obsidian to vault" if switched else "Opened Obsidian")
         self.append_event(
             {
                 "type": "obsidian.open_attempted",
                 "vault_id": vault_id,
-                "command": used_uri_command,
-                "fallback_command": "open -a Obsidian",
+                "registered": bool(register_vault),
                 "app_open_returncode": app_code,
-                "restarted_running_app": was_running,
+                "uri_open_returncode": uri_code,
                 "uri_target": str(self.graph_path),
             }
         )
         return True
 
-    def _register_obsidian_vault(self) -> str:
+    def _register_obsidian_vault(self) -> Optional[str]:
+        """Add this vault to Obsidian's local config (opt-in). Never deletes other vaults."""
         vault_id = hashlib.sha256(str(self.root).encode("utf-8")).hexdigest()[:16]
         config_path = Path.home() / "Library" / "Application Support" / "obsidian" / "obsidian.json"
         try:
@@ -575,7 +716,6 @@ class MeetingWriter:
             else:
                 config = {}
             vaults = config.setdefault("vaults", {})
-            _prune_old_uttergraph_vaults(vaults, current_root=self.root)
             vaults[vault_id] = {
                 "path": str(self.root),
                 "ts": int(datetime.now().timestamp() * 1000),
@@ -583,9 +723,10 @@ class MeetingWriter:
             }
             config_path.write_text(json.dumps(config, sort_keys=True) + "\n", encoding="utf-8")
             self.append_event({"type": "obsidian.vault_registered", "vault_id": vault_id})
+            return vault_id
         except (OSError, json.JSONDecodeError) as exc:
             self.append_event({"type": "obsidian.register_failed", "error": str(exc)})
-        return vault_id
+            return None
 
     def finish(self) -> None:
         self.record_status("stopped")
@@ -594,23 +735,208 @@ class MeetingWriter:
         self.record_status("paused", "meeting paused; run uttergraph start to continue")
 
 
+def _frontmatter_aliases(text: str) -> List[str]:
+    """Pull the YAML frontmatter aliases list out of an entity file. Tolerant of formatting."""
+    if not text.startswith("---"):
+        return []
+    try:
+        end = text.index("\n---", 3)
+    except ValueError:
+        return []
+    block = text[3:end]
+    aliases: List[str] = []
+    in_list = False
+    for line in block.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("aliases"):
+            after = stripped.split(":", 1)[1].strip() if ":" in stripped else ""
+            if after.startswith("[") and after.endswith("]"):
+                inner = after[1:-1]
+                aliases.extend(_parse_inline_alias_list(inner))
+                in_list = False
+            else:
+                in_list = True
+            continue
+        if in_list:
+            if stripped.startswith("- "):
+                aliases.append(_clean_alias_value(stripped[2:]))
+            elif stripped and not stripped.startswith("-"):
+                in_list = False
+    return [alias for alias in aliases if alias]
+
+
+def _parse_inline_alias_list(inner: str) -> List[str]:
+    parts = re.split(r",\s*", inner.strip())
+    return [_clean_alias_value(part) for part in parts if part.strip()]
+
+
+def _clean_alias_value(raw: str) -> str:
+    raw = raw.strip()
+    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+        raw = raw[1:-1]
+    return raw.strip()
+
+
+def _canonicalize_wikilinks(content: str, alias_map: Dict[str, str]) -> str:
+    """Rewrite `[[Alias]]` and `[[Alias|display]]` to `[[Canonical]]` using *alias_map*.
+
+    Leaves transclusion targets like `[[transcript#^seg-…]]` alone (those have a `#` separator).
+    Leaves wikilinks whose target is already the canonical name unchanged.
+    """
+    if not alias_map:
+        return content
+
+    def _rewrite(match: re.Match) -> str:
+        target = match.group(1).strip()
+        display = match.group(2)
+        if "#" in target:
+            return match.group(0)
+        canonical = alias_map.get(target.casefold())
+        if canonical is None or canonical == target:
+            return match.group(0)
+        if display is None:
+            # Preserve original-cased display text so the prose still reads naturally.
+            return "[[" + canonical + "|" + target + "]]" if target.casefold() != canonical.casefold() else "[[" + canonical + "]]"
+        return "[[" + canonical + "|" + display + "]]"
+
+    return re.sub(r"\[\[([^\[\]\n]+?)(?:\|([^\[\]\n]+?))?\]\]", _rewrite, content)
+
+
+def _strip_self_wikilinks(content: str, self_name: str) -> str:
+    """Remove [[Self]] and [[Self|display]] inside the entity's own body. Keeps frontmatter."""
+    if not self_name.strip():
+        return content
+    # Skip frontmatter so aliases lists with the self name aren't mangled.
+    body_start = 0
+    if content.startswith("---"):
+        end = content.find("\n---", 3)
+        if end != -1:
+            body_start = end + len("\n---")
+    head = content[:body_start]
+    body = content[body_start:]
+    pattern = re.compile(
+        r"\[\[" + re.escape(self_name) + r"(?:\|([^\[\]\n]+?))?\]\]",
+        flags=re.IGNORECASE,
+    )
+
+    def _unwrap(match: re.Match) -> str:
+        display = match.group(1)
+        return display if display is not None else self_name
+
+    return head + pattern.sub(_unwrap, body)
+
+
+def _wikify_entity_references(content: str, known_names: set[str]) -> str:
+    """Wrap unbracketed mentions of known entity names with [[…]] in entity-file body sections.
+
+    Skips:
+      - YAML frontmatter (between the first pair of `---` delimiters).
+      - The single H1 heading line (`# Entity Name`).
+      - Fenced code blocks (``` … ```).
+      - Substrings that are already inside `[[…]]`.
+      - Substrings inside Obsidian transclusion targets like `[[transcript#^seg-…]]`.
+
+    Idempotent: if every reference is already wikilinked, the output equals the input.
+    Sorts names by length descending so that "AI Build-out" matches before "AI" would.
+    """
+    if not known_names:
+        return content
+    lines = content.splitlines(keepends=True)
+    in_frontmatter = False
+    frontmatter_done = False
+    fenced = False
+    h1_seen = False
+    sorted_names = sorted((n for n in known_names if n.strip()), key=len, reverse=True)
+    out: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        # Track YAML frontmatter (only the first --- block at top of file).
+        if not frontmatter_done and stripped == "---":
+            if not in_frontmatter and not out:
+                in_frontmatter = True
+                out.append(line)
+                continue
+            if in_frontmatter:
+                in_frontmatter = False
+                frontmatter_done = True
+                out.append(line)
+                continue
+        if in_frontmatter:
+            out.append(line)
+            continue
+        if stripped.startswith("```"):
+            fenced = not fenced
+            out.append(line)
+            continue
+        if fenced:
+            out.append(line)
+            continue
+        if not h1_seen and stripped.startswith("# "):
+            h1_seen = True
+            out.append(line)
+            continue
+        out.append(_wikify_line(line, sorted_names))
+    return "".join(out)
+
+
+def _wikify_line(line: str, sorted_names: List[str]) -> str:
+    """Wrap whole-token mentions of any name in *sorted_names* with [[…]] unless already wrapped."""
+    for name in sorted_names:
+        pattern = re.compile(
+            r"(?<!\[)(?<!\w)" + re.escape(name) + r"(?!\w)(?![^\[]*\]\])",
+            flags=re.IGNORECASE,
+        )
+        # Only replace occurrences that are NOT already inside a [[…]] span.
+        line = _replace_outside_wikilinks(line, pattern, name)
+    return line
+
+
+def _replace_outside_wikilinks(text: str, pattern: re.Pattern, replacement_name: str) -> str:
+    """Run *pattern* against the parts of *text* that aren't inside [[…]]; wrap each match."""
+    result: List[str] = []
+    cursor = 0
+    while cursor < len(text):
+        bracket_start = text.find("[[", cursor)
+        if bracket_start == -1:
+            result.append(_apply_replace(text[cursor:], pattern, replacement_name))
+            break
+        result.append(_apply_replace(text[cursor:bracket_start], pattern, replacement_name))
+        bracket_end = text.find("]]", bracket_start + 2)
+        if bracket_end == -1:
+            # Unclosed; leave the rest untouched.
+            result.append(text[bracket_start:])
+            break
+        result.append(text[bracket_start : bracket_end + 2])
+        cursor = bracket_end + 2
+    return "".join(result)
+
+
+def _apply_replace(segment: str, pattern: re.Pattern, replacement_name: str) -> str:
+    def _wrap(match: re.Match) -> str:
+        # Preserve the matched casing inside the alias-piped form so headings/relationships read naturally.
+        matched = match.group(0)
+        if matched == replacement_name:
+            return "[[" + replacement_name + "]]"
+        return "[[" + replacement_name + "|" + matched + "]]"
+
+    return pattern.sub(_wrap, segment)
+
+
 def _obsidian_vault_file_uri(vault_name: str, file_name: str) -> str:
     return "obsidian://open?vault=" + quote(vault_name, safe="") + "&file=" + quote(file_name, safe="")
 
 
-def _macos_app_is_running(app_name: str) -> bool:
-    code, output, _ = _run_command(["osascript", "-e", f'application "{app_name}" is running'])
-    return code == 0 and output.strip().lower() == "true"
-
-
-def _quit_macos_app(app_name: str) -> None:
-    _run_command(["osascript", "-e", f'tell application "{app_name}" to quit'])
-
-
-def _wait_for_macos_app_to_quit(app_name: str, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
+def _wait_for_obsidian_ready(timeout: float) -> None:
+    """Poll until Obsidian appears running on macOS, up to *timeout* seconds. Best-effort only."""
+    if sys.platform != "darwin":
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
     while time.monotonic() < deadline:
-        if not _macos_app_is_running(app_name):
+        code, output, _ = _run_command(
+            ["osascript", "-e", 'application "Obsidian" is running'],
+            timeout=1.0,
+        )
+        if code == 0 and output.strip().lower() == "true":
             return
         time.sleep(0.2)
 
@@ -621,6 +947,7 @@ def _empty_graph_memory() -> Dict[str, Any]:
         "canonical_entities": [],
         "active_threads": [],
         "do_not_create_nodes": [],
+        "meeting_kind": None,
     }
 
 
@@ -673,26 +1000,61 @@ def _merge_text_list(existing: Any, incoming: Any, limit: int) -> List[str]:
     return values[-limit:]
 
 
+def _merge_meeting_kind(existing: Any, incoming: Any) -> Optional[Dict[str, Any]]:
+    """Replace meeting_kind wholesale if incoming has a non-empty label; otherwise keep existing."""
+    incoming_kind = _coerce_meeting_kind(incoming)
+    if incoming_kind is not None:
+        return incoming_kind
+    return _coerce_meeting_kind(existing)
+
+
+def _coerce_meeting_kind(value: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(value, dict):
+        return None
+    label = str(value.get("label") or "").strip()
+    if not label:
+        return None
+    node_types = [str(item).strip() for item in value.get("node_types") or [] if str(item).strip()]
+    hubs = [safe_obsidian_name(str(item), fallback="").strip() for item in value.get("hubs") or []]
+    hubs = [hub for hub in hubs if hub]
+    return {"label": label, "node_types": node_types[:24], "hubs": hubs[:16]}
+
+
 def _merge_canonical_entities(existing: Any, incoming: Any, limit: int) -> List[Dict[str, Any]]:
+    """Merge existing + incoming canonical entries with LRU recency eviction.
+
+    Entries touched by `incoming` move to the end of the ordered dict so they survive the
+    [-limit:] cap. Without this, recently-mentioned canonicals could be evicted just because
+    they were originally added long ago.
+    """
     merged: Dict[str, set[str]] = {}
-    for source in [existing, incoming]:
-        if not isinstance(source, list):
-            continue
-        for item in source:
-            if not isinstance(item, dict):
-                continue
-            name = safe_obsidian_name(str(item.get("name") or ""), fallback="").strip()
-            if not name:
-                continue
-            aliases = merged.setdefault(name, set())
-            raw_aliases = item.get("aliases")
-            if isinstance(raw_aliases, list):
-                for alias in raw_aliases:
-                    clean_alias = safe_obsidian_name(str(alias), fallback="").strip()
-                    if clean_alias and clean_alias.casefold() != name.casefold():
-                        aliases.add(clean_alias)
+    if isinstance(existing, list):
+        for item in existing:
+            _add_canonical_entry(merged, item, touch=False)
+    if isinstance(incoming, list):
+        for item in incoming:
+            _add_canonical_entry(merged, item, touch=True)
     results = [{"name": name, "aliases": sorted(aliases)} for name, aliases in merged.items()]
     return results[-limit:]
+
+
+def _add_canonical_entry(merged: Dict[str, set[str]], item: Any, *, touch: bool) -> None:
+    if not isinstance(item, dict):
+        return
+    name = safe_obsidian_name(str(item.get("name") or ""), fallback="").strip()
+    if not name:
+        return
+    if touch and name in merged:
+        # Re-insert so this entry counts as most-recently-mentioned for FIFO eviction.
+        aliases = merged.pop(name)
+        merged[name] = aliases
+    aliases = merged.setdefault(name, set())
+    raw_aliases = item.get("aliases")
+    if isinstance(raw_aliases, list):
+        for alias in raw_aliases:
+            clean_alias = safe_obsidian_name(str(alias), fallback="").strip()
+            if clean_alias and clean_alias.casefold() != name.casefold():
+                aliases.add(clean_alias)
 
 
 def _obsidian_graph_defaults() -> Dict[str, Any]:
@@ -728,27 +1090,6 @@ def _obsidian_graph_defaults() -> Dict[str, Any]:
         "scale": 1,
         "close": False,
     }
-
-
-def _prune_old_uttergraph_vaults(vaults: Dict[str, Any], current_root: Path) -> None:
-    meetings_dir = current_root.parent.resolve()
-    current = current_root.resolve()
-    for vault_id, value in list(vaults.items()):
-        if not isinstance(value, dict):
-            continue
-        path_text = str(value.get("path") or "")
-        if not path_text:
-            continue
-        try:
-            path = Path(path_text).expanduser().resolve()
-        except OSError:
-            continue
-        if path == current or path.parent != meetings_dir:
-            continue
-        if path.exists():
-            value["open"] = False
-        else:
-            del vaults[vault_id]
 
 
 def _run_open_command(command: List[str]) -> tuple[int, str]:

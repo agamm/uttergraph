@@ -33,6 +33,11 @@ class DictationConfig:
     chunking_strategy: str = "auto"
     stream: bool = True
     silence_rms_threshold: float = 80.0
+    fallback_model: str = "gpt-4o-transcribe"
+    max_retries: int = 3
+    silence_calibration_chunks: int = 4
+    silence_calibration_floor: float = 30.0
+    silence_calibration_ceiling: float = 200.0
 
 
 class DictationTranscriber:
@@ -55,13 +60,20 @@ class DictationTranscriber:
         self.graph = graph
         self.config = config
         self.client = client
-        self._silence_threshold = _resolve_silence_threshold(config.silence_rms_threshold)
+        self._silence_threshold, self._silence_threshold_explicit = _resolve_silence_threshold(
+            config.silence_rms_threshold
+        )
         self._stop_event = threading.Event()
         self._finish_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._in_flight: Set[str] = set()
         self._written_item_ids = writer.transcript_item_ids()
         self._last_status = ""
+        self._active_model = config.model
+        self._fallback_used = False
+        self._unknown_event_warned = False
+        self._calibration_samples: list[float] = []
+        self._calibrated = self._silence_threshold_explicit
 
     def start(self) -> None:
         if self.client is None:
@@ -118,6 +130,8 @@ class DictationTranscriber:
         started_at = time.monotonic()
         try:
             silence_rms = _wav_pcm16_rms(chunk.path)
+            if silence_rms is not None:
+                self._maybe_calibrate_silence(silence_rms)
             if silence_rms is not None and silence_rms < self._silence_threshold:
                 self._mark_locally_silent(chunk, silence_rms)
                 return
@@ -130,9 +144,10 @@ class DictationTranscriber:
                     "chunk_id": chunk.chunk_id,
                     "duration_ms": chunk.duration_ms,
                     "rms": round(silence_rms, 2) if silence_rms is not None else None,
+                    "model": self._active_model,
                 }
             )
-            segments = self._transcribe_chunk(chunk)
+            segments = self._transcribe_with_retries(chunk)
             elapsed = time.monotonic() - started_at
             self.queue_log.mark_transcribed([chunk.chunk_id], item_id="dictation:" + chunk.chunk_id)
             self.writer.append_event(
@@ -141,6 +156,7 @@ class DictationTranscriber:
                     "chunk_id": chunk.chunk_id,
                     "segments": len(segments),
                     "latency_sec": round(elapsed, 3),
+                    "model": self._active_model,
                 }
             )
             if segments:
@@ -159,6 +175,95 @@ class DictationTranscriber:
             self._in_flight.discard(chunk.chunk_id)
             show_action_busy(None)
 
+    def _transcribe_with_retries(self, chunk: QueuedAudioChunk) -> list[str]:
+        """Wrap _transcribe_chunk with exponential backoff and a one-time diarization fallback.
+
+        Fallback is on its own budget — switching from diarized to plain doesn't consume a retry.
+        Fallback only triggers on auth/404-style errors that signal the diarized model is genuinely
+        unavailable for this account; transient 5xx/timeouts are retried instead, so a flaky chunk
+        does not permanently downgrade the rest of the meeting.
+        """
+        max_attempts = max(1, self.config.max_retries)
+        attempt = 0
+        last_exc: Optional[Exception] = None
+        while attempt < max_attempts:
+            try:
+                return self._transcribe_chunk(chunk)
+            except Exception as exc:
+                last_exc = exc
+                message = str(exc)
+                if (
+                    not self._fallback_used
+                    and self._active_model != self.config.fallback_model
+                    and _looks_like_diarize_unavailable(exc, message)
+                ):
+                    show_status(
+                        f"Diarized model unavailable; falling back to {self.config.fallback_model}."
+                    )
+                    self.writer.append_event(
+                        {
+                            "type": "dictation.fallback_to_plain",
+                            "from_model": self._active_model,
+                            "to_model": self.config.fallback_model,
+                            "error": message,
+                        }
+                    )
+                    self._active_model = self.config.fallback_model
+                    self._fallback_used = True
+                    # Don't burn a retry on the model switch.
+                    continue
+                attempt += 1
+                if attempt >= max_attempts:
+                    break
+                delay = 2.0 ** (attempt - 1)
+                self.writer.append_event(
+                    {
+                        "type": "dictation.retry",
+                        "chunk_id": chunk.chunk_id,
+                        "attempt": attempt,
+                        "delay_seconds": delay,
+                        "error": message,
+                    }
+                )
+                time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
+    def _maybe_calibrate_silence(self, rms: float) -> None:
+        """Estimate the noise floor from the first N chunks and pick a threshold a bit above it.
+
+        Skipped entirely when the user set UTTERGRAPH_SILENCE_RMS_THRESHOLD explicitly. Bounded by
+        config.silence_calibration_floor/ceiling so a freak loud or dead-quiet sample can't pin
+        the threshold to absurd values.
+        """
+        if self._calibrated:
+            return
+        self._calibration_samples.append(rms)
+        if len(self._calibration_samples) < self.config.silence_calibration_chunks:
+            return
+        baseline = sorted(self._calibration_samples)[len(self._calibration_samples) // 2]
+        # Voice usually sits 3-5x above ambient noise; pick 2.5x to keep recall high.
+        proposed = max(
+            self.config.silence_calibration_floor,
+            min(self.config.silence_calibration_ceiling, baseline * 2.5),
+        )
+        previous = self._silence_threshold
+        self._silence_threshold = proposed
+        self._calibrated = True
+        self.writer.append_event(
+            {
+                "type": "dictation.silence_calibrated",
+                "baseline_rms": round(baseline, 2),
+                "samples": [round(value, 2) for value in self._calibration_samples],
+                "previous_threshold": round(previous, 2),
+                "new_threshold": round(proposed, 2),
+            }
+        )
+        if abs(proposed - previous) > 5:
+            show_status(
+                f"Silence threshold auto-calibrated: {previous:.0f} -> {proposed:.0f} (baseline {baseline:.0f})."
+            )
+
     def _mark_locally_silent(self, chunk: QueuedAudioChunk, silence_rms: float) -> None:
         self.queue_log.mark_transcribed([chunk.chunk_id], item_id="silence:" + chunk.chunk_id)
         self.writer.append_event(
@@ -175,9 +280,10 @@ class DictationTranscriber:
 
     def _transcribe_chunk(self, chunk: QueuedAudioChunk) -> list[str]:
         assert self.client is not None
+        diarized = "diarize" in self._active_model.lower()
         request: dict[str, Any] = {
-            "model": self.config.model,
-            "response_format": "diarized_json",
+            "model": self._active_model,
+            "response_format": "diarized_json" if diarized else "json",
             "chunking_strategy": self.config.chunking_strategy,
             "language": self.config.language,
             "stream": self.config.stream,
@@ -211,6 +317,12 @@ class DictationTranscriber:
                                 "event": event_type,
                             }
                         )
+                        if not self._unknown_event_warned and event_type:
+                            self._unknown_event_warned = True
+                            show_status(
+                                f"Unknown transcription stream event '{event_type}'; "
+                                "OpenAI may have changed the API. Continuing."
+                            )
             else:
                 payload = _event_to_dict(response)
                 for segment in _response_segments(payload):
@@ -298,9 +410,14 @@ def _speaker_label(value: Any) -> str:
     clean = str(value or "").strip()
     if not clean:
         return "Unknown speaker"
-    if clean.lower().startswith("speaker"):
-        return clean
-    return "Speaker " + clean
+    lowered = clean.lower()
+    # Strip API-style prefixes (speaker_0, speaker-A) so we don't end up with "Speaker speaker_0".
+    stripped = re.sub(r"^speaker[_\-\s]*", "", clean, flags=re.IGNORECASE).strip()
+    if not stripped:
+        return "Unknown speaker"
+    if lowered.startswith("speaker"):
+        return "Speaker " + stripped if stripped != clean else clean
+    return "Speaker " + stripped
 
 
 def _segment_item_id(chunk: QueuedAudioChunk, payload: dict[str, Any], index: int) -> str:
@@ -311,14 +428,35 @@ def _segment_item_id(chunk: QueuedAudioChunk, payload: dict[str, Any], index: in
     return chunk.chunk_id + ":" + suffix
 
 
-def _resolve_silence_threshold(default: float) -> float:
+def _resolve_silence_threshold(default: float) -> tuple[float, bool]:
+    """Returns (threshold, user_set_explicitly). When unset, calibration kicks in at runtime."""
     raw_value = os.environ.get("UTTERGRAPH_SILENCE_RMS_THRESHOLD")
     if raw_value is None:
-        return default
+        return default, False
     try:
-        return max(0.0, float(raw_value))
+        return max(0.0, float(raw_value)), True
     except ValueError:
-        return default
+        return default, False
+
+
+def _looks_like_diarize_unavailable(exc: Exception, message: str) -> bool:
+    """Conservative: only fall back when the API clearly says the diarized model isn't available.
+
+    Reads `status_code` off the exception (openai SDK exceptions expose this) and only fires on
+    401/403/404 paired with a diarization-related message. Plain transient errors (timeouts,
+    5xx, connection resets) take the retry path instead.
+    """
+    status_code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    text = message.lower()
+    diarize_mentioned = "diariz" in text or "diarized_json" in text
+    if not diarize_mentioned:
+        return False
+    if status_code in (401, 403, 404):
+        return True
+    # Some SDK error wrappers don't surface status_code; trust strong textual signals only.
+    if "not found" in text or "does not have access" in text or "model_not_found" in text:
+        return True
+    return False
 
 
 def _wav_pcm16_rms(path) -> Optional[float]:  # type: ignore[no-untyped-def]

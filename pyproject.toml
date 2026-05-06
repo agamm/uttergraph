@@ -7,14 +7,28 @@ name = "uttergraph"
 version = "0.1.0"
 description = "Local CLI meeting recorder that writes an Obsidian-compatible meeting graph."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Agam More" }]
+keywords = ["meeting", "obsidian", "knowledge-graph", "transcription", "openai"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Office/Business",
+]
 dependencies = [
-  "openai>=2.0.0",
-  "openai-agents>=0.1.0",
-  "python-dotenv>=1.0.0",
-  "rich>=13.7",
-  "sounddevice>=0.4.6",
-  "textual>=8.2.4",
+  "openai>=2.0.0,<3",
+  "openai-agents>=0.1.0,<1",
+  "python-dotenv>=1.0.0,<2",
+  "rich>=13.7,<15",
+  "sounddevice>=0.4.6,<1",
+  "textual>=8.2.4,<10",
 ]
 
 [project.optional-dependencies]

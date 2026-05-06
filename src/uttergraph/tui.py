@@ -327,7 +327,7 @@ class MeetingApp(App):
         event.input.value = ""
         if not line:
             return
-        if line.lower() in self._stop_phrases:
+        if _is_stop_intent(line, self._stop_phrases):
             self._exit_reason = "stopped"
             try:
                 self._on_submit(line)
@@ -653,6 +653,22 @@ def _fallback_select(
     except EOFError:
         return fallback
     return value or fallback
+
+
+def _is_stop_intent(line: str, exact_phrases: set[str]) -> bool:
+    """Match exact stop phrases plus /end-style slash commands.
+
+    Slash commands match as line prefixes followed by end-of-string or whitespace, so
+    "/end this meeting" or "/stop please" both end recording, while "the API will exit
+    cleanly" does not.
+    """
+    lowered = line.lower().strip()
+    if lowered in exact_phrases:
+        return True
+    for cmd in ("/end", "/stop"):
+        if lowered == cmd or lowered.startswith(cmd + " "):
+            return True
+    return False
 
 
 def _fallback_ask(
